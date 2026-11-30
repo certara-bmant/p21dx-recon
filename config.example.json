@@ -1,0 +1,63 @@
+{
+  "schemaVersion": 1,
+  "sourceLabels": {
+    "A": "Sample Manifest (site-entered)",
+    "B": "Lab / Vendor Data",
+    "C": "EDC Data"
+  },
+  "merge1": {
+    "primaryKey": { "colA": "AccessionNo", "colB": "AccessionNumber", "normVariant": "alnum-upper" },
+    "fallbackKey": {
+      "components": [
+        { "label": "Subject", "colA": "SiteSubjNo", "colB": "LabPatientID", "normVariant": "trim-upper" },
+        { "label": "Visit", "colA": "VisitLabel", "colB": "VisitName", "normVariant": "trim-upper" },
+        { "label": "Sample type", "colA": "SpecimenType", "colB": "Analyte", "normVariant": "trim-upper" }
+      ]
+    }
+  },
+  "merge2": {
+    "primaryKey": {
+      "components": [
+        { "label": "Accession", "colA": "AccessionNo", "colB": "PKAccessionNo", "normVariant": "alnum-upper" },
+        { "label": "Timepoint", "colA": "Timepoint", "colB": "Timepoint", "normVariant": "trim-upper" }
+      ]
+    },
+    "fallbackKey": {
+      "components": [
+        { "label": "Subject", "colA": "SiteSubjNo", "colB": "EDCSubjNo", "normVariant": "trim-upper" },
+        { "label": "Visit", "colA": "VisitLabel", "colB": "EDCVisit", "normVariant": "trim-upper" }
+      ]
+    },
+    "notDoneCol": "SampleNotDone",
+    "notDoneValue": "Y"
+  },
+  "fieldMappings": [
+    { "include": true, "label": "Sex", "colA": "SubjectSex", "colB": "Sex", "type": "exact", "toleranceDays": 0 },
+    { "include": true, "label": "DOB", "colA": "SubjectDOB", "colB": "DOB", "type": "date", "toleranceDays": 0 },
+    { "include": true, "label": "Collection Time", "colA": "CollectionTime", "colB": "DrawTime", "type": "time", "toleranceDays": 15 }
+  ],
+  "fieldMappings2": [],
+  "expectedSample": {
+    "sources": {
+      "A": {
+        "enabled": true,
+        "subjectCol": "SiteSubjNo",
+        "visitCol": "VisitLabel",
+        "sampleTypeCol": "SpecimenType",
+        "cohortCol": "Cohort",
+        "periodCol": "",
+        "timepointCol": "Timepoint"
+      },
+      "B": { "enabled": false, "subjectCol": "", "visitCol": "", "sampleTypeCol": "", "cohortCol": "", "periodCol": "", "timepointCol": "" },
+      "C": { "enabled": false, "subjectCol": "", "visitCol": "", "sampleTypeCol": "", "cohortCol": "", "periodCol": "", "timepointCol": "" }
+    },
+    "samplePlan": [
+      { "cohort": "", "visit": "SCREENING", "period": "", "timepoint": "", "sampleType": "PD Biomarker", "required": "Y", "order": "" },
+      { "cohort": "", "visit": "WEEK 4", "period": "", "timepoint": "PRE-DOSE", "sampleType": "PK Trough", "required": "Y", "order": "" },
+      { "cohort": "Cohort A", "visit": "WEEK 4", "period": "", "timepoint": "2H POST", "sampleType": "PK Peak", "required": "Y", "order": "" },
+      { "cohort": "", "visit": "WEEK 8", "period": "", "timepoint": "", "sampleType": "PK Trough", "required": "Y", "order": "" },
+      { "cohort": "Cohort A", "visit": "WEEK 8", "period": "", "timepoint": "", "sampleType": "PK Peak", "required": "Y", "order": "" }
+    ],
+    "valueAliases": []
+  }
+}

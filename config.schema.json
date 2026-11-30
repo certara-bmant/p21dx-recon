@@ -1,0 +1,218 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://p21-recon.local/config.schema.json",
+  "title": "P21 Reconciliation configuration",
+  "description": "Everything needed to re-run a reconciliation against the same source formats: which columns form the matching keys, which fields get cross-checked, and the expected-sample plan (a protocol template). Deliberately excludes anything run-specific (who ran it, when) and, by design, can never contain subject-level or clinical data — every value in this document is metadata about column names and protocol structure, not data about any subject. Exported by the tool's 'Export configuration' button and re-loaded with 'Import configuration'.",
+  "type": "object",
+  "required": ["schemaVersion", "merge1", "fieldMappings", "expectedSample"],
+  "additionalProperties": false,
+  "properties": {
+    "schemaVersion": {
+      "type": "integer",
+      "const": 1,
+      "description": "Format version of this document. A file with no schemaVersion is treated as version 1; a file with a higher version than this tool understands is still imported on a best-effort basis, with a warning."
+    },
+    "generatedAt": {
+      "type": "string",
+      "format": "date-time",
+      "description": "Optional. ISO 8601 timestamp of when this file was exported. Informational only — never required, never used for matching."
+    },
+    "sourceLabels": {
+      "type": "object",
+      "description": "Optional. The free-text display names given to each source when this configuration was saved (e.g. 'Sample Manifest (site-entered)'). Restoring these on import is cosmetic only — it does not change which columns are matched.",
+      "additionalProperties": false,
+      "properties": {
+        "A": { "type": "string" },
+        "B": { "type": "string" },
+        "C": { "type": "string" }
+      }
+    },
+    "merge1": {
+      "description": "Required. The Stage 1 merge (Source A × Source B) — the merge every reconciliation has, matching the original two-source POC.",
+      "$ref": "#/$defs/mergeStage"
+    },
+    "merge2": {
+      "description": "Optional. The Stage 2 merge (Stage 1's result × Source C), present only when the saved configuration used a third source. Omit entirely (or set null) for a two-source study. notDoneCol/notDoneValue configure the one signal this tool will ever accept as confirmation that a sample was intentionally not collected — see README's 'Per-sample status' section.",
+      "oneOf": [
+        { "type": "null" },
+        {
+          "allOf": [
+            { "$ref": "#/$defs/mergeStage" },
+            {
+              "type": "object",
+              "properties": {
+                "notDoneCol": { "type": "string", "description": "Column in Source C whose value confirms a sample was deliberately not collected. Blank means this signal isn't configured — absence then never implies 'Not applicable', only 'No'." },
+                "notDoneValue": { "type": "string", "default": "Y", "description": "The value in notDoneCol that means 'confirmed not done' (case-insensitive)." }
+              }
+            }
+          ]
+        }
+      ]
+    },
+    "fieldMappings": {
+      "type": "array",
+      "description": "Required (may be empty). Stage 1 field-level cross-checks (demographics, collection date/time, etc.) — Step 3 in the tool.",
+      "items": { "$ref": "#/$defs/fieldMapping" }
+    },
+    "fieldMappings2": {
+      "type": "array",
+      "description": "Optional. Stage 2 field-level cross-checks against Source C. Only meaningful when merge2 is present.",
+      "items": { "$ref": "#/$defs/fieldMapping" }
+    },
+    "expectedSample": {
+      "description": "Required. Step 5's configuration: which sources to check sample presence against, the sample plan itself, and any value aliases.",
+      "type": "object",
+      "required": ["sources", "samplePlan"],
+      "additionalProperties": false,
+      "properties": {
+        "sources": {
+          "type": "object",
+          "description": "Per-source column mapping for the expected-sample check, keyed A/B/C. A source with enabled=false (or omitted) isn't checked.",
+          "additionalProperties": false,
+          "properties": {
+            "A": { "$ref": "#/$defs/expectedSampleSource" },
+            "B": { "$ref": "#/$defs/expectedSampleSource" },
+            "C": { "$ref": "#/$defs/expectedSampleSource" }
+          }
+        },
+        "samplePlan": {
+          "type": "array",
+          "description": "The protocol's expected-sample schedule. Safe to persist and reuse across runs of the same study — this is a protocol template, never subject data.",
+          "items": { "$ref": "#/$defs/samplePlanRow" }
+        },
+        "valueAliases": {
+          "type": "array",
+          "description": "Optional. Cross-vendor terminology crosswalk for genuine vocabulary differences (not formatting differences, which resolve automatically) — see README's 'Cohorts, visit qualifiers, and cross-vendor terminology'.",
+          "items": { "$ref": "#/$defs/valueAlias" }
+        }
+      }
+    }
+  },
+  "$defs": {
+    "normVariant": {
+      "type": "string",
+      "enum": ["trim-upper", "alnum-upper", "alnum-upper-no-leading-zeros"],
+      "default": "trim-upper",
+      "description": "Normalization applied to both sides before comparing a key component. alnum-upper strips everything but letters/digits (for barcode-style values that may carry inconsistent punctuation); alnum-upper-no-leading-zeros additionally drops leading zeros (for numeric IDs recorded with inconsistent zero-padding)."
+    },
+    "keyComponent": {
+      "type": "object",
+      "required": ["colA", "colB"],
+      "additionalProperties": false,
+      "properties": {
+        "label": { "type": "string", "description": "Display name for this key component, e.g. 'Subject', 'Accession', 'Timepoint'." },
+        "colA": { "type": "string", "description": "Column name on the left side of this merge stage. Blank means this component (or, for a single-component primary key, the whole key) is disabled." },
+        "colB": { "type": "string", "description": "Column name on the right side of this merge stage." },
+        "normVariant": { "$ref": "#/$defs/normVariant" }
+      }
+    },
+    "keySpec": {
+      "type": "object",
+      "description": "An ordered list of one or more key components. A primary key with exactly one component is the common case (a single shared barcode/accession column); composite keys (e.g. accession number + timepoint) and fallback keys use more than one.",
+      "required": ["components"],
+      "additionalProperties": false,
+      "properties": {
+        "components": {
+          "type": "array",
+          "items": { "$ref": "#/$defs/keyComponent" }
+        }
+      }
+    },
+    "mergeStage": {
+      "type": "object",
+      "required": ["primaryKey", "fallbackKey"],
+      "additionalProperties": true,
+      "properties": {
+        "primaryKey": {
+          "description": "The sample-level identifier (barcode/accession number) that should match exactly regardless of subject-ID formatting differences between sources. May be expressed either as a single {colA, colB, normVariant} pair (the common case) or, if the key genuinely needs more than one column (e.g. accession number + timepoint), the same {components:[...]} shape as fallbackKey.",
+          "oneOf": [
+            {
+              "type": "object",
+              "required": ["colA", "colB"],
+              "additionalProperties": false,
+              "properties": {
+                "colA": { "type": "string" },
+                "colB": { "type": "string" },
+                "normVariant": { "$ref": "#/$defs/normVariant" }
+              }
+            },
+            { "$ref": "#/$defs/keySpec" }
+          ]
+        },
+        "fallbackKey": {
+          "description": "Used only when the primary key is blank or doesn't match a given record. A free-form, user-named list of components — e.g. Subject + Visit + Sample type, or Subject + Visit + Timepoint — not a fixed set of roles. An empty components list disables the fallback tier entirely.",
+          "$ref": "#/$defs/keySpec"
+        }
+      }
+    },
+    "fieldMapping": {
+      "type": "object",
+      "required": ["label", "colA", "colB", "type"],
+      "additionalProperties": false,
+      "properties": {
+        "include": { "type": "boolean", "default": true, "description": "Whether this cross-check is active. A mapping can be saved but temporarily disabled." },
+        "label": { "type": "string" },
+        "colA": { "type": "string" },
+        "colB": { "type": "string" },
+        "type": {
+          "type": "string",
+          "enum": ["exact", "date", "datetime", "time", "contains"],
+          "description": "Comparison method. 'exact' is alphanumeric-normalized equality; 'date'/'datetime'/'time' are tolerant, calendar-aware comparisons (see toleranceDays); 'contains' allows one side to be a site-prefixed/suffixed version of the other."
+        },
+        "toleranceDays": {
+          "type": "number",
+          "default": 0,
+          "description": "For 'date'/'datetime', tolerance in days; for 'time', tolerance in minutes (the field name is historical). Ignored for 'exact'/'contains'."
+        }
+      }
+    },
+    "expectedSampleSource": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "enabled": { "type": "boolean", "default": false, "description": "Whether this source is checked for sample presence. A sample counts as found if it's present in ANY enabled source (union, not intersection)." },
+        "subjectCol": { "type": "string" },
+        "visitCol": { "type": "string" },
+        "sampleTypeCol": { "type": "string" },
+        "cohortCol": { "type": "string", "description": "Optional. Blank means this source doesn't carry cohort — fine as long as at least one enabled source does, or every plan row is cohort-unscoped." },
+        "periodCol": { "type": "string", "description": "Optional, same wildcard behavior as cohortCol." },
+        "timepointCol": { "type": "string", "description": "Optional, same wildcard behavior as cohortCol." }
+      }
+    },
+    "samplePlanRow": {
+      "type": "object",
+      "required": ["visit", "sampleType"],
+      "additionalProperties": false,
+      "properties": {
+        "cohort": {
+          "type": "string",
+          "description": "Optional. Blank applies to every cohort. May be a single value or a comma/semicolon-separated list ('Cohort A, Cohort B') to cover more than one cohort without a duplicate row per cohort."
+        },
+        "visit": { "type": "string" },
+        "period": { "type": "string", "description": "Optional qualifier, blank = don't care." },
+        "timepoint": { "type": "string", "description": "Optional qualifier, blank = don't care." },
+        "sampleType": { "type": "string" },
+        "required": {
+          "type": "string",
+          "enum": ["Y", "W", "O", "N"],
+          "default": "Y",
+          "description": "Y = missing is an error, W = missing is a warning, O = missing is informational only, N = row is inactive (plan rows are commonly left in place but set to N rather than deleted)."
+        },
+        "order": {
+          "type": "string",
+          "description": "Optional. A number (as a string) giving this visit's position in sequence (e.g. Screening=1, WEEK 4=2, WEEK 8=3). If set, a missing required sample is reported as the informational 'Not yet due' instead of a real gap when no checked source shows the subject has reached this visit order yet. Blank (the default) preserves plain missing/found behavior. This is ordinal, not calendar-date-aware — it cannot distinguish 'hasn't happened yet because the study is ongoing' from 'the subject stopped before reaching it'; see README's 'Known limitations'."
+        }
+      }
+    },
+    "valueAlias": {
+      "type": "object",
+      "required": ["dimension", "raw", "canonical"],
+      "additionalProperties": false,
+      "properties": {
+        "dimension": { "type": "string", "enum": ["cohort", "visit", "period", "timepoint", "sampleType"] },
+        "raw": { "type": "string", "description": "The value as it actually appears in the data being checked." },
+        "canonical": { "type": "string", "description": "The value as it appears in the sample plan, that 'raw' should be treated as equivalent to." }
+      }
+    }
+  }
+}

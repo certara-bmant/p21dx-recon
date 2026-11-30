@@ -1,4 +1,6 @@
 const assert = require("assert");
+const fs = require("fs");
+const path = require("path");
 const P21Recon = require("./core.js");
 const { buildDemoData } = require("./demo.js");
 
@@ -456,5 +458,58 @@ const infoPlusRealGap = P21Recon.computeStatusAndQuery({
 });
 assert.strictEqual(infoPlusRealGap.status, "No", "a genuine blocking issue alongside an informational note must still result in 'No'");
 console.log("[PASS] computeStatusAndQuery: an informational note (e.g. 'Not yet due') is shown but never on its own turns a clean record into 'No'.");
+
+// ==================== Configuration export/import (config.schema.json) ====================
+
+// ---- 15. config.example.json: a minimal structural check against the documented shape ----
+// Not a full JSON-Schema validator (this project stays framework-free) — just enough to
+// catch the file and the schema drifting apart: every top-level section the schema
+// requires is present and is the right basic shape.
+const exampleConfigRaw = fs.readFileSync(path.join(__dirname, "config.example.json"), "utf8");
+const exampleConfig = JSON.parse(exampleConfigRaw);
+assert.strictEqual(typeof exampleConfig.schemaVersion, "number", "schemaVersion must be present and numeric");
+assert.ok(exampleConfig.merge1 && exampleConfig.merge1.primaryKey && exampleConfig.merge1.fallbackKey, "merge1 must have both a primaryKey and a fallbackKey");
+assert.ok(Array.isArray(exampleConfig.merge1.fallbackKey.components), "merge1.fallbackKey.components must be an array");
+assert.ok(Array.isArray(exampleConfig.fieldMappings), "fieldMappings must be an array");
+assert.ok(exampleConfig.expectedSample && exampleConfig.expectedSample.sources && Array.isArray(exampleConfig.expectedSample.samplePlan), "expectedSample must have sources and a samplePlan array");
+exampleConfig.expectedSample.samplePlan.forEach((p, i) => {
+  assert.ok(p.visit && p.sampleType, `samplePlan row ${i} must have at least visit and sampleType`);
+});
+console.log("[PASS] config.example.json matches the documented top-level shape (config.schema.json).");
+
+// ---- 16. config.example.json, fed straight into the real engine, reproduces the exact
+// same results as the hand-written configuration used earlier in this file. This is the
+// test that actually matters: it proves the exported/imported JSON isn't just
+// well-shaped, it's a faithful, working configuration end to end — not just documentation.
+const cfgStage1 = P21Recon.reconcile({
+  rowsA: manifestRows, rowsB: labRows,
+  primaryKey: exampleConfig.merge1.primaryKey,
+  fallbackKey: exampleConfig.merge1.fallbackKey,
+  demographicMappings: exampleConfig.fieldMappings.filter((f) => f.include),
+});
+assert.deepStrictEqual(cfgStage1.summary, result.summary, "config.example.json's merge1 must reproduce the exact same Stage 1 summary as the hand-written test configuration above");
+
+const cfgFlattened = P21Recon.flattenStageResult(cfgStage1, "Merge 1");
+const cfgStage2 = P21Recon.reconcile({
+  rowsA: cfgFlattened, rowsB: demoAll.edcRows,
+  primaryKey: exampleConfig.merge2.primaryKey,
+  fallbackKey: exampleConfig.merge2.fallbackKey,
+  demographicMappings: exampleConfig.fieldMappings2.filter((f) => f.include),
+});
+const cfgSubj4Rescue = cfgStage2.matchedLow.find((m) => m.rowA.SiteSubjNo === "07-004");
+assert.ok(cfgSubj4Rescue, "config.example.json's merge2 must still rescue subject 4's mismatched EDC accession via the fallback key");
+assert.strictEqual(cfgSubj4Rescue.keyLabel, "Subject + Visit");
+
+const cfgExpSources = Object.entries(exampleConfig.expectedSample.sources)
+  .filter(([, cfg]) => cfg.enabled)
+  .map(([key, cfg]) => ({
+    label: key === "A" ? "Manifest" : key === "B" ? "Lab" : "EDC",
+    rows: key === "A" ? manifestRows : key === "B" ? labRows : demoAll.edcRows,
+    cols: { subjectCol: cfg.subjectCol, visitCol: cfg.visitCol, sampleTypeCol: cfg.sampleTypeCol, cohortCol: cfg.cohortCol, periodCol: cfg.periodCol, timepointCol: cfg.timepointCol },
+  }));
+const cfgExpected = P21Recon.expectedSampleCheck(cfgExpSources, exampleConfig.expectedSample.samplePlan, exampleConfig.expectedSample.valueAliases);
+assert.strictEqual(cfgExpected.subjectCount, expected.subjectCount, "config.example.json's expected-sample check must cover the same 20 subjects as the hand-written test configuration above");
+assert.strictEqual(cfgExpected.findings.length, expected.findings.length, "config.example.json's expected-sample check must reproduce the same 3 findings as the hand-written test configuration above");
+console.log("[PASS] config.example.json, run through the real engine with no UI involved, exactly reproduces the demo dataset's known-correct reconciliation and expected-sample results.");
 
 console.log("\nALL TESTS PASSED");

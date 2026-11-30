@@ -84,6 +84,16 @@
 <div class="wrap">
   <div class="stepper" id="stepper"></div>
 
+  <div class="card" id="configToolbar" style="padding:12px 18px; margin-bottom:14px; display:flex; flex-wrap:wrap; align-items:center; gap:10px;">
+    <strong style="font-size:13px;">Configuration</strong>
+    <span class="small">(keys, field mappings, sample plan, aliases — never subject data, safe to save and reuse)</span>
+    <button class="btn secondary" id="exportConfigBtn" style="margin-left:auto;">⬇ Export configuration</button>
+    <label class="btn secondary" style="margin:0; cursor:pointer;">⬆ Import configuration
+      <input type="file" id="importConfigFile" accept=".json" style="display:none;">
+    </label>
+  </div>
+  <div id="configStatus" class="small" style="margin: -8px 2px 14px 2px;"></div>
+
   <!-- STEP 1: LOAD DATA -->
   <section class="card" id="step1">
     <h2>Step 1 — Load your data sources</h2>
@@ -1563,8 +1573,13 @@
         <td>${esc(p.category || "—")}${p.barcodeLike ? " (barcode-like)" : ""}</td>
       </tr>`).join("") + `</table>`;
 
-    fillSelect($("primaryA"), state.fileA.headers, s.primary ? s.primary.colA : "");
-    fillSelect($("primaryB"), state.fileB.headers, s.primary ? s.primary.colB : "");
+    // Only auto-suggest a default when nothing is already set — preserves manual
+    // edits (or an imported configuration) across repeated visits to this step,
+    // the same pattern already used below for Merge 2's keys.
+    const primaryDefaultA = (state.primaryKey && state.primaryKey.colA) ? state.primaryKey.colA : (s.primary ? s.primary.colA : "");
+    const primaryDefaultB = (state.primaryKey && state.primaryKey.colB) ? state.primaryKey.colB : (s.primary ? s.primary.colB : "");
+    fillSelect($("primaryA"), state.fileA.headers, primaryDefaultA);
+    fillSelect($("primaryB"), state.fileB.headers, primaryDefaultB);
     if (!document.getElementById("primaryClaimNote")) {
       $("primaryScoreNote").insertAdjacentHTML("afterend", ` <span id="primaryClaimNote" class="note" style="color:var(--amber);"></span>`);
     }
@@ -1573,8 +1588,12 @@
     $("primaryB").onchange = updatePrimaryNote;
 
     // Fallback key defaults to the suggestion's components but is otherwise a
-    // free-form, user-editable list — see renderKeyComponentRows above.
-    state.fallbackKey.components = (s.fallback.components || []).map((c) => ({ ...c }));
+    // free-form, user-editable list — see renderKeyComponentRows above. Only
+    // applied when empty, so it doesn't clobber manual edits or an imported
+    // configuration if this step is revisited.
+    if (!state.fallbackKey.components.length) {
+      state.fallbackKey.components = (s.fallback.components || []).map((c) => ({ ...c }));
+    }
     renderKeyComponentRows("fb1Rows", state.fallbackKey.components, state.fileA.headers, state.fileB.headers);
 
     // Stage 2 (EDC merge) only appears when a third source was loaded.
@@ -1707,7 +1726,10 @@
   });
 
   function populateStep3() {
-    state.fieldRows = autoSuggestFields();
+    // Only auto-suggest when empty — preserves manual edits (or an imported
+    // configuration) if this step is revisited, consistent with Stage 2's
+    // fieldRows2 below (which already worked this way).
+    if (!state.fieldRows.length) state.fieldRows = autoSuggestFields();
     renderFieldRows();
     if (state.fileC) {
       $("stage2FieldBlock").style.display = "block";
@@ -2231,6 +2253,224 @@
     r.findings.forEach((f) => lines.push([f.subject, f.cohort, f.visit, f.period, f.timepoint, f.sampleType, f.severity, f.issue].map(csvEscape).join(",")));
 
     downloadCsv("p21_expected_sample_findings.csv", lines);
+  });
+
+  // ---------- Configuration export / import ----------
+  // Persists exactly the metadata described in config.schema.json: column-name
+  // references, comparison types, and the sample plan. Never subject/clinical
+  // data — every value here is a column name, a normalization choice, or a
+  // protocol-template row, all of which are safe to save and reuse across runs
+  // of the same study against the same source formats.
+  function downloadJson(filename, obj) {
+    const blob = new Blob([JSON.stringify(obj, null, 2)], { type: "application/json" });
+    const a = document.createElement("a");
+    a.href = URL.createObjectURL(blob);
+    a.download = filename;
+    a.click();
+  }
+
+  function cloneKeyComponents(components) {
+    return (components || []).map((c) => ({ label: c.label || "Key", colA: c.colA || "", colB: c.colB || "", normVariant: c.normVariant || "trim-upper" }));
+  }
+  function cloneFieldRows(rows) {
+    return (rows || []).map((r) => ({ include: r.include !== false, label: r.label || "", colA: r.colA || "", colB: r.colB || "", type: r.type || "exact", toleranceDays: r.toleranceDays || 0 }));
+  }
+
+  function buildConfigExport() {
+    return {
+      schemaVersion: 1,
+      generatedAt: new Date().toISOString(),
+      sourceLabels: {
+        A: state.fileA ? state.fileA.label : "",
+        B: state.fileB ? state.fileB.label : "",
+        C: state.fileC ? state.fileC.label : "",
+      },
+      merge1: {
+        primaryKey: state.primaryKey && state.primaryKey.colA && state.primaryKey.colB
+          ? { colA: state.primaryKey.colA, colB: state.primaryKey.colB, normVariant: state.primaryKey.normVariant || "trim-upper" }
+          : { colA: "", colB: "" },
+        fallbackKey: { components: cloneKeyComponents(state.fallbackKey.components) },
+      },
+      merge2: state.fileC ? {
+        primaryKey: { components: cloneKeyComponents(state.primaryKey2.components) },
+        fallbackKey: { components: cloneKeyComponents(state.fallbackKey2.components) },
+        notDoneCol: state.notDoneCol || "",
+        notDoneValue: state.notDoneValue || "Y",
+      } : null,
+      fieldMappings: cloneFieldRows(state.fieldRows),
+      fieldMappings2: state.fileC ? cloneFieldRows(state.fieldRows2) : [],
+      expectedSample: {
+        sources: {
+          A: { ...state.expSources.A },
+          B: { ...state.expSources.B },
+          C: { ...state.expSources.C },
+        },
+        samplePlan: (state.samplePlan || []).map((p) => ({
+          cohort: p.cohort || "", visit: p.visit || "", period: p.period || "", timepoint: p.timepoint || "",
+          sampleType: p.sampleType || "", required: p.required || "Y", order: p.order || "",
+        })),
+        valueAliases: (state.valueAliases || []).map((a) => ({ dimension: a.dimension, raw: a.raw, canonical: a.canonical })),
+      },
+    };
+  }
+
+  // Every column-name reference in the just-applied config, checked against the
+  // headers actually present in whichever files are loaded right now. A column
+  // that no longer exists (a vendor renamed something, or the wrong file got
+  // loaded) silently becomes a no-op match rather than an error — same as
+  // picking "— none —" — so this is the only thing that makes that visible.
+  function validateImportedColumns() {
+    const warnings = [];
+    function checkCol(where, col, headers, sideName) {
+      if (col && headers && headers.length && !headers.includes(col)) {
+        warnings.push(`${where}: column "${col}" not found in ${sideName}`);
+      }
+    }
+    function checkComponents(where, components, headersL, headersR, sideL, sideR) {
+      (components || []).forEach((c) => {
+        checkCol(`${where} "${c.label || "Key"}"`, c.colA, headersL, sideL);
+        checkCol(`${where} "${c.label || "Key"}"`, c.colB, headersR, sideR);
+      });
+    }
+    const headersA = state.fileA ? state.fileA.headers : [];
+    const headersB = state.fileB ? state.fileB.headers : [];
+    const headersC = state.fileC ? state.fileC.headers : [];
+    const headersLeft2 = (state.fileA && state.fileB) ? stage1HeaderUnion() : [];
+
+    if (state.primaryKey && (state.primaryKey.colA || state.primaryKey.colB)) {
+      checkCol("Merge 1 primary key", state.primaryKey.colA, headersA, state.fileA ? state.fileA.label : "Source A");
+      checkCol("Merge 1 primary key", state.primaryKey.colB, headersB, state.fileB ? state.fileB.label : "Source B");
+    }
+    checkComponents("Merge 1 fallback key", state.fallbackKey.components, headersA, headersB, state.fileA ? state.fileA.label : "Source A", state.fileB ? state.fileB.label : "Source B");
+
+    if (state.fileC) {
+      checkComponents("Merge 2 primary key", state.primaryKey2.components, headersLeft2, headersC, "Merge 1 result", state.fileC.label);
+      checkComponents("Merge 2 fallback key", state.fallbackKey2.components, headersLeft2, headersC, "Merge 1 result", state.fileC.label);
+      checkCol('"Not done" flag column', state.notDoneCol, headersC, state.fileC.label);
+    }
+
+    (state.fieldRows || []).forEach((r) => {
+      checkCol(`Field mapping "${r.label}"`, r.colA, headersA, state.fileA ? state.fileA.label : "Source A");
+      checkCol(`Field mapping "${r.label}"`, r.colB, headersB, state.fileB ? state.fileB.label : "Source B");
+    });
+    if (state.fileC) {
+      (state.fieldRows2 || []).forEach((r) => {
+        checkCol(`Stage 2 field mapping "${r.label}"`, r.colA, headersLeft2, "Merge 1 result");
+        checkCol(`Stage 2 field mapping "${r.label}"`, r.colB, headersC, state.fileC.label);
+      });
+    }
+
+    ["A", "B", "C"].forEach((key) => {
+      const file = key === "A" ? state.fileA : key === "B" ? state.fileB : state.fileC;
+      if (!file) return;
+      const cfg = state.expSources[key];
+      if (!cfg || !cfg.enabled) return;
+      ["subjectCol", "visitCol", "sampleTypeCol", "cohortCol", "periodCol", "timepointCol"].forEach((role) => {
+        checkCol(`Expected-sample check (${file.label}) ${role}`, cfg[role], file.headers, file.label);
+      });
+    });
+
+    return warnings;
+  }
+
+  function applyImportedConfig(cfg) {
+    if (!cfg || typeof cfg !== "object") {
+      $("configStatus").textContent = "That file doesn't look like a P21 Reconciliation configuration (not a JSON object).";
+      $("configStatus").style.color = "#c0392b";
+      return;
+    }
+    const notes = [];
+    if (cfg.schemaVersion === undefined) notes.push("No schemaVersion found in the file — assuming version 1.");
+    else if (cfg.schemaVersion > 1) notes.push(`This file was saved by a newer version of the tool (schemaVersion ${cfg.schemaVersion}) — some settings may not import correctly.`);
+
+    if (cfg.sourceLabels) {
+      if (cfg.sourceLabels.A && state.fileA) { $("labelA").value = cfg.sourceLabels.A; state.fileA.label = cfg.sourceLabels.A; }
+      if (cfg.sourceLabels.B && state.fileB) { $("labelB").value = cfg.sourceLabels.B; state.fileB.label = cfg.sourceLabels.B; }
+      if (cfg.sourceLabels.C && state.fileC) { $("labelC").value = cfg.sourceLabels.C; state.fileC.label = cfg.sourceLabels.C; }
+    }
+
+    const m1 = cfg.merge1 || {};
+    state.primaryKey = (m1.primaryKey && m1.primaryKey.colA && m1.primaryKey.colB)
+      ? { colA: m1.primaryKey.colA, colB: m1.primaryKey.colB, normVariant: m1.primaryKey.normVariant || "trim-upper" }
+      : { colA: "", colB: "" };
+    state.fallbackKey = { components: cloneKeyComponents(m1.fallbackKey && m1.fallbackKey.components) };
+
+    const m2 = cfg.merge2 || null;
+    if (m2) {
+      state.primaryKey2 = { components: cloneKeyComponents(m2.primaryKey && m2.primaryKey.components) };
+      state.fallbackKey2 = { components: cloneKeyComponents(m2.fallbackKey && m2.fallbackKey.components) };
+      state.notDoneCol = m2.notDoneCol || "";
+      state.notDoneValue = m2.notDoneValue || "Y";
+    } else {
+      state.primaryKey2 = { components: [] };
+      state.fallbackKey2 = { components: [] };
+      state.notDoneCol = "";
+      state.notDoneValue = "Y";
+    }
+
+    state.fieldRows = cloneFieldRows(cfg.fieldMappings);
+    state.fieldRows2 = cloneFieldRows(cfg.fieldMappings2);
+
+    const es = cfg.expectedSample || {};
+    const blankExpSource = () => ({ enabled: false, subjectCol: "", visitCol: "", sampleTypeCol: "", cohortCol: "", periodCol: "", timepointCol: "" });
+    const srcs = es.sources || {};
+    state.expSources = {
+      A: { ...blankExpSource(), ...(srcs.A || {}) },
+      B: { ...blankExpSource(), ...(srcs.B || {}) },
+      C: { ...blankExpSource(), ...(srcs.C || {}) },
+    };
+    state.samplePlan = (es.samplePlan || []).map((p) => ({
+      cohort: p.cohort || "", visit: p.visit || "", period: p.period || "", timepoint: p.timepoint || "",
+      sampleType: p.sampleType || "", required: p.required || "Y", order: p.order || "",
+    }));
+    state.valueAliases = (es.valueAliases || []).map((a) => ({ dimension: a.dimension || "timepoint", raw: a.raw || "", canonical: a.canonical || "" }));
+
+    // Re-render every step that reads this configuration, using the same code
+    // paths as normal navigation — safe to call repeatedly now that Step 2/3
+    // only auto-suggest when the relevant state is still empty.
+    populateStep2();
+    populateStep3();
+    populateStep5();
+
+    const warnings = notes.concat(validateImportedColumns());
+    const status = $("configStatus");
+    if (warnings.length) {
+      status.innerHTML = `Imported, with ${warnings.length} thing${warnings.length > 1 ? "s" : ""} to check:<br>` + warnings.map((w) => `• ${esc(w)}`).join("<br>");
+      status.style.color = "#b8860b";
+    } else {
+      status.textContent = "Configuration imported — review Steps 2, 3, and 5, then re-run the reconciliation.";
+      status.style.color = "";
+    }
+  }
+
+  $("exportConfigBtn").addEventListener("click", () => {
+    const cfg = buildConfigExport();
+    const stamp = new Date().toISOString().slice(0, 10);
+    downloadJson(`p21_recon_config_${stamp}.json`, cfg);
+  });
+  $("importConfigFile").addEventListener("change", (e) => {
+    const f = e.target.files[0];
+    if (!f) return;
+    if (!state.fileA || !state.fileB) {
+      alert("Load Source A and Source B (Step 1) first, so the saved column names can be checked against your data.");
+      e.target.value = "";
+      return;
+    }
+    const reader = new FileReader();
+    reader.onload = () => {
+      let cfg;
+      try {
+        cfg = JSON.parse(reader.result);
+      } catch (err) {
+        $("configStatus").textContent = "Error: not valid JSON (" + err.message + ")";
+        $("configStatus").style.color = "#c0392b";
+        e.target.value = "";
+        return;
+      }
+      applyImportedConfig(cfg);
+      e.target.value = "";
+    };
+    reader.readAsText(f);
   });
 
   renderStepper(1);

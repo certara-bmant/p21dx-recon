@@ -28,6 +28,8 @@ This update is the direct response to that assessment. Nothing about the core id
 
 **A rough first pass at "not yet due."** Giving each visit a sequence number in the plan (optional) lets the tool tell "this subject genuinely hasn't reached this visit yet" apart from "this is a missing sample," showing the former as an informational note rather than a flagged problem. It's a visit-order-based approximation, not a true calendar-date check — see "What's still not covered" below for exactly where that falls short.
 
+**A first step toward saving your settings.** Everything that configures a reconciliation — the matching keys, the field cross-checks, the sample plan, the aliases — can now be saved to a file and loaded back in later, instead of re-entering it every time. There's a button for it above the step list: "Export configuration" saves a file, "Import configuration" loads one (after you've loaded your Source A and B files, so it has something to check the saved column names against). It never saves subject data — only column names and settings, the same category of thing the sample plan already was. This is a first step, not the full picture: it's a file you manage yourself, not something the tool remembers automatically between visits — see "What's still not covered."
+
 ## What this means in practice
 
 Click "Load Demo Data" and the demo now includes three files (manifest, lab, and a synthetic EDC extract) instead of two, with two new deliberately broken cases added to prove the new mechanics work: one sample that's genuinely never collected and is confirmed "not done" in EDC (showing up as Not applicable, not a false alarm), and one sample where EDC's own accession number has a typo — caught by the primary key failing and the fallback key correctly rescuing it, the same safety net that already existed for the manifest-vs-lab merge.
@@ -36,7 +38,7 @@ Click "Load Demo Data" and the demo now includes three files (manifest, lab, and
 
 This round focused on the things the assessment flagged as structural gaps in how the tool matches and reports, not everything in it. Still missing, and worth being upfront about:
 
-- **No saved configuration.** Every batch still means re-entering the keys, field mappings, and plan from scratch. This is next — and safe to build, since a configuration is just settings, not subject data.
+- **Saving your settings is now a file you manage, not something the tool remembers for you.** You can export and import a configuration (see above), but there's no in-browser list of saved configurations yet, no automatic saving, and no history of which file you used last time.
 - **No history** of past reconciliations or which files were used when.
 - **Harmonization is still limited to the expected-sample check.** A genuine vocabulary difference (one system calling a visit something different from another) only gets resolved there today, not everywhere a comparison happens.
 - **"Not due yet" is now approximated, not fully solved.** You can optionally give each visit a sequence number in the plan (Screening, then WEEK 4, then WEEK 8, and so on), and a missing sample for a visit nobody's reached yet shows as an informational note instead of a flagged problem. But this only knows visit order, not actual calendar dates — so it genuinely can't tell "hasn't happened yet because the study's still running" apart from "the subject dropped out before getting there." A real fix needs each subject's own schedule compared against today's date, which is a bigger piece of work still ahead.
@@ -46,4 +48,4 @@ None of these are signs the underlying approach doesn't work — they're the nex
 
 ## Why it still doesn't need to "store" anything
 
-That part hasn't changed. Everything still happens inside the browser tab — three files instead of two now, but still nothing uploaded to a server, saved to a database, or sent anywhere. Close the tab and it's gone. Configuration (keys, plan, aliases) is the one category of thing worth eventually saving between sessions, and even that hasn't been built yet — it's a deliberate choice to wait until the shape of the rest of the tool has settled, not an oversight.
+That part hasn't changed. Everything still happens inside the browser tab — three files instead of two now, but still nothing uploaded to a server, saved to a database, or sent anywhere. Close the tab and it's gone, except for whatever configuration file you deliberately chose to download — and that file only ever holds column names and settings, never a row of subject data.

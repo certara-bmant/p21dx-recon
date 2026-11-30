@@ -17,7 +17,7 @@ The assessment compared the original two-source POC, tab by tab, against a real 
 7. **A report header** — files used, generation timestamp, and a free-text analyst/run-by field — shown on screen and in the CSV export, addressing the assessment's "Information in the report" gap.
 8. **A fixed bug the assessment's own testing would have hit:** selecting "None" for the primary key didn't actually clear it — the stale previous key silently stayed in effect. Fixed, and now covered by a regression test.
 
-What the assessment flagged that is **deliberately still not covered** in this pass — see "Known limitations" for the full list, but the headline ones: harmonization (Visit/Timepoint/Subject/Arm correspondence tables) as a dedicated step *before* keys are confirmed, rather than only inside Step 5's value-aliases; saving/reusing a reconciliation configuration across batches; a history of past reconciliations and files; schedule-date-aware expected-sample timing (so a not-yet-due sample isn't flagged early); and the primary/backup aliquot substitution rule. None of these are architectural blockers — they're the next increments, prioritized in "Suggested next steps."
+What the assessment flagged that is **deliberately still not covered** in this pass — see "Known limitations" for the full list, but the headline ones: harmonization (Visit/Timepoint/Subject/Arm correspondence tables) as a dedicated step *before* keys are confirmed, rather than only inside Step 5's value-aliases; a history of past reconciliations and files; schedule-date-aware expected-sample timing (so a not-yet-due sample isn't flagged early — an ordinal approximation now exists, see "Cohorts, visit qualifiers, and cross-vendor terminology"); and the primary/backup aliquot substitution rule. Saving/reusing a reconciliation configuration across batches has since been addressed — see "Saving and reusing a configuration" below. None of the rest are architectural blockers — they're the next increments, prioritized in "Suggested next steps."
 
 ## Why this exists
 
@@ -95,6 +95,8 @@ Turning a dimension (Cohort/Period/Timepoint) off — either by unchecking the o
 | `core.js` | The matching/reconciliation algorithms, framework-free, embedded verbatim inside `index.html`. Kept as a separate file too so it can be unit-tested with Node and read/reviewed independently of the UI. |
 | `demo.js` | Generates the synthetic demo dataset (20 subjects, manifest vs. lab vs. EDC data, with deliberately injected gaps — see below). |
 | `test.js` | Node test harness. Run with `node test.js` (requires Node, no other dependencies). Verifies the key-suggestion, reconciliation, three-source chaining, and expected-sample logic against the demo dataset before it's trusted inside the browser UI. |
+| `config.schema.json` | JSON Schema for the exportable/importable configuration — see "Saving and reusing a configuration." |
+| `config.example.json` | A concrete, verified example configuration matching this demo dataset — import it after loading Demo Data to see it reproduce the same setup. |
 
 ## Cohorts, visit qualifiers, and cross-vendor terminology
 
@@ -111,6 +113,19 @@ Real study designs are rarely one flat visit schedule. Different cohorts/arms ca
 `test.js` has explicit regression coverage for all three: Cohort B correctly shows zero PK Peak findings of any kind; a clean Cohort A subject matches the timepoint-qualified WEEK 4 rows with zero findings; a cosmetic spelling difference resolves without an alias; and a genuine vocabulary difference is flagged until an alias is supplied, then resolves.
 
 What's still a manual step, deliberately: deciding which raw values need an alias in the first place. The tool doesn't attempt to suggest aliases the way it suggests column keys — value-level fuzzy-matching across an entire vendor's vocabulary is a much larger and riskier proposition than column-level matching (the failure mode is silently merging two things that are actually different, which is worse than not merging at all). If this turns out to be a frequent need, the next step would be surfacing *unmatched, non-wildcarded* qualifier values as suggested-alias candidates for human review, rather than fully automating it.
+
+## Saving and reusing a configuration
+
+A first step toward persistence: everything needed to re-run a reconciliation against the same source formats — both merge stages' keys, the "not done" flag, both stages' field mappings, the Step 5 source mappings, the sample plan, and value aliases — can now be exported as a single JSON file and re-imported later, instead of re-entering all of it by hand every batch.
+
+`config.schema.json` is the formal contract (JSON Schema, draft 2020-12) describing exactly that document — every field, its type, and what it means; `config.example.json` is a concrete instance matching this demo dataset's own configuration (load "Demo Data," then import this file, to see it reproduce the exact same setup). The toolbar above the step indicator (visible from any step) has **Export configuration** and **Import configuration** buttons:
+
+- **Export** serializes the current state — column names, normalization choices, comparison types, the sample plan — into that schema and downloads it. It never contains a row of subject/clinical data; every value in it is a column name or a protocol-template row, the same "safe to persist" category the sample plan itself was always described as.
+- **Import** requires Source A and B to already be loaded (so the saved column names have something to be checked against), replaces the current configuration wholesale, and re-renders Steps 2, 3, and 5 from it. Any column name that no longer exists in the currently loaded files (a vendor renamed something, or the wrong file got loaded) is called out in a consolidated warning rather than silently becoming an inert "— none —" selection, which is what would otherwise happen with no visible signal at all.
+
+This also fixed a real, independent bug along the way: Step 2's fallback key and Step 3's field mappings used to silently re-auto-suggest (discarding any manual edits) every time their "Next" button was clicked, even on a second pass after going Back to make a change — inconsistent with how Merge 2's keys and Stage 2's field mappings already behaved (auto-suggest only when empty). Both now follow the same "only auto-suggest once, never overwrite what's already there" rule, which is also what makes importing a configuration before proceeding through the steps safe.
+
+What this is **not**: a saved-sessions or run-history feature. It saves *how to reconcile*, not *the result of having reconciled*, or *which specific files were used on which date* — see "Known limitations" for what's still ahead (history of past runs, schedule-date-aware timing, and the rest).
 
 ## Field cross-checks with structurally different values ("contains" matching)
 
@@ -163,7 +178,7 @@ Deliberately still not covered, per the assessment's own findings (grouped by th
 
 - **Harmonization is still Step-5-only.** The assessment wants Visit/Timepoint/Subject-ID/Arm correspondence tables applied as a dedicated step *before* keys are confirmed; today the alias mechanism only exists inside Step 5's expected-sample check (cohort/period/timepoint qualifiers), not as a general pre-processing stage applied ahead of Step 3's field cross-checks or either merge stage's keys.
 - **Claimed-column warnings cover Stage 1 only.** Stage 2's primary/fallback key dropdowns and field mappings (against the flattened Merge 1 output and the third source) don't yet get the same reused-column warning, since the flattened side's "claimed" columns span two underlying sources rather than one clean namespace.
-- **No saved/reusable configuration.** Keys, field mappings, tolerances, the sample plan, and value aliases all have to be re-entered for each batch. This is explicitly the next safe increment — none of it is subject data, so persisting it doesn't touch the no-repository constraint — but it hasn't been built yet.
+- **Saved/reusable configuration is now file-based only, not session persistence.** "Saving and reusing a configuration" (above) covers export/import as a JSON file; there's still no in-browser list of recently-used configurations, no auto-save, and no versioning beyond whatever file-naming discipline the user applies themselves.
 - **No history of past reconciliations or files.** A heavier ask than saved configuration (it implies retaining file provenance, e.g. which DTA-validated Lab/Vendor file was used), and not attempted here.
 - **No schedule-date-aware expected-sample timing — only an ordinal approximation.** The optional plan `order` field (see "Cohorts, visit qualifiers, and cross-vendor terminology") softens this but doesn't solve it: it can tell "nobody's reached this visit order yet" from "already reached it," but not "hasn't reached it yet because the study is ongoing" from "dropped out before reaching it" — those look identical with no actual calendar dates to compare against a data cut-off. A sample that's simply not yet due by real schedule-date logic can still be misread either way by the ordinal version.
 - **No primary/backup aliquot substitution.** A primary sample absent from the Lab/Vendor Data but covered by a backup aliquot (per the sample management plan) should not be flagged missing; this concept isn't modeled at all yet.
@@ -186,8 +201,8 @@ Deliberately still not covered, per the assessment's own findings (grouped by th
 In the order they build on each other:
 
 1. **Harmonization as a dedicated, pre-key step.** Generalize the value-alias mechanism beyond Step 5's qualifiers into correspondence tables applied to Visit name, Timepoint, Subject ID, and Arm before Step 2/3, so the same study-wide vocabulary mapping covers every stage rather than only the expected-sample check.
-2. **Save and reuse a reconciliation configuration per study.** Safe to build now — it's metadata, not subject data — and directly addresses the assessment's most-repeated "must be entered again for each batch" complaint.
-3. **Claimed-column warnings for Stage 2.**
-4. **Schedule-date-aware expected-sample timing and the primary/backup aliquot rule** — the two most complex remaining items; worth their own design pass rather than bundling into the above.
-5. **A history of reconciliations and files**, once the shape of saved configuration (step 2) has proven out and there's a concrete decision about what gets retained.
+2. **Claimed-column warnings for Stage 2.**
+3. **Full schedule-date-aware expected-sample timing and the primary/backup aliquot rule** — the two most complex remaining items; worth their own design pass rather than bundling into the above. (A simpler ordinal approximation of the timing problem already exists — see "Cohorts, visit qualifiers, and cross-vendor terminology.")
+4. **A history of reconciliations and files**, now that saved configuration exists as a concrete, exportable shape to build history retention around.
+5. **In-browser configuration management** — a recently-used list, or saving straight into the browser rather than a downloaded file — once file-based export/import has proven out in practice.
 6. Validate against a real (de-identified or synthetic) three-source dataset from the PK reconciliation group to see how the key-suggestion heuristics and EDC-merge defaults hold up outside the demo dataset, and extend the synonym dictionary based on what that surfaces.
