@@ -76,11 +76,36 @@
   function buildDemoData() {
     const manifestHeaders = ["SiteSubjNo", "Cohort", "VisitLabel", "SpecimenType", "Timepoint", "AccessionNo", "CollectionDate", "CollectionTime", "SubjectSex", "SubjectDOB"];
     const labHeaders = ["LabPatientID", "VisitName", "Analyte", "AccessionNumber", "ReceivedDate", "DrawTime", "Sex", "DOB"];
+    // EDC (Source C — optional third source, mirroring the real process's "accession
+    // number + timepoint" unique key). EDC and the Sample Manifest share the same
+    // Visit/Timepoint vocabulary and site-formatted subject ID, since both are
+    // site-entered/derived the same way — it's specifically the lab/vendor file
+    // that uses different naming, which is the harmonization problem the rest of
+    // this demo already exercises. PKAccessionNo is EDC's own record of the
+    // accession number issued for that sample (normally identical to the
+    // manifest's AccessionNo for the same physical draw).
+    const edcHeaders = ["EDCSubjNo", "EDCVisit", "Timepoint", "PKAccessionNo", "SampleNotDone", "CollectionDate", "CollectionTime"];
 
     const manifestRows = [];
     const labRows = [];
+    const edcRows = [];
     let accessionSeq = 100000;
     const nextAccession = () => "PK" + String(accessionSeq++).padStart(6, "0");
+    // Deliberate EDC-side data-entry error: subject 4's WEEK 4 PK Trough accession
+    // number is transposed in EDC relative to what the manifest/lab actually used.
+    // Stage 2's primary key (accession + timepoint) will miss this record; it
+    // should be rescued by Stage 2's fallback key (Subject + Visit + Timepoint)
+    // instead — proving the same tiered primary-then-fallback design that already
+    // works for Stage 1 also works for the EDC merge.
+    function edcAccessionFor(n, ev, realAcc) {
+      if (n === 4 && ev.visit === "WEEK 4" && ev.sampleType === "PK Trough") {
+        // Flip a middle digit to a value well outside the real PK100000-PK100199
+        // sequence used by this demo, so the deliberate typo can never coincide
+        // with another subject's genuine accession number.
+        return realAcc.slice(0, 3) + "9" + realAcc.slice(4);
+      }
+      return realAcc;
+    }
 
     function demographicsFor(n) {
       const baseSex = n % 2 === 0 ? "F" : "M";
@@ -100,9 +125,20 @@
       const dem = demographicsFor(n);
 
       for (const ev of events) {
-        // Subject 3: entire WEEK 8 / PK Trough sample never happened (gap in both sources)
-        if (n === 3 && ev.visit === "WEEK 8" && ev.sampleType === "PK Trough") continue;
-        // Subject 15: dropout after WEEK 4 — no WEEK 8 samples at all
+        // Subject 3: entire WEEK 8 / PK Trough sample never happened (gap in both the
+        // manifest and the lab). EDC still carries a record of it, correctly flagged
+        // "not done" — this is the one case where the engine can tell "genuinely not
+        // applicable" apart from "missing, unconfirmed" (contrast with subject 15 below).
+        if (n === 3 && ev.visit === "WEEK 8" && ev.sampleType === "PK Trough") {
+          edcRows.push({
+            EDCSubjNo: subjA, EDCVisit: ev.visit, Timepoint: ev.timepoint,
+            PKAccessionNo: "", SampleNotDone: "Y", CollectionDate: "", CollectionTime: "",
+          });
+          continue;
+        }
+        // Subject 15: dropout after WEEK 4 — no WEEK 8 data anywhere, not even an EDC
+        // "not done" flag. A realistic, messier case: nobody confirmed it, so it stays
+        // a flagged gap rather than a confirmed not-applicable.
         if (n === 15 && ev.visit === "WEEK 8") continue;
 
         const manifestVisit = ev.visit;
@@ -119,6 +155,7 @@
         // but with no shared key the two records can never be linked automatically.
         // (Only Cohort A subjects reach this branch, since only Cohort A has a Peak event.)
         if (n === 7 && ev.visit === "WEEK 4" && ev.sampleType === "PK Peak") {
+          const labAcc = nextAccession();
           manifestRows.push({
             SiteSubjNo: subjA, Cohort: cohort, VisitLabel: manifestVisit, SpecimenType: manifestType, Timepoint: ev.timepoint,
             AccessionNo: "", CollectionDate: collectionDate, CollectionTime: manifestTime,
@@ -126,8 +163,17 @@
           });
           labRows.push({
             LabPatientID: subjB, VisitName: labVisit, Analyte: labType,
-            AccessionNumber: nextAccession(), ReceivedDate: collectionDate, DrawTime: labTime,
+            AccessionNumber: labAcc, ReceivedDate: collectionDate, DrawTime: labTime,
             Sex: dem.labSex, DOB: dem.labDOB,
+          });
+          // EDC still has its own record of the accession (it comes from the lab's
+          // report back to the site, not from the manifest), but since the manifest
+          // row that Stage 1 produces for this gap carries none of EDC's expected
+          // merge-key columns, this is a genuine data gap Stage 2 can't retroactively
+          // resolve either — a realistic limit worth keeping, not engineering around.
+          edcRows.push({
+            EDCSubjNo: subjA, EDCVisit: ev.visit, Timepoint: ev.timepoint,
+            PKAccessionNo: labAcc, SampleNotDone: "", CollectionDate: collectionDate, CollectionTime: manifestTime,
           });
           continue;
         }
@@ -146,6 +192,10 @@
             AccessionNumber: sharedAcc, ReceivedDate: collectionDate, DrawTime: labTime,
             Sex: dem.labSex, DOB: dem.labDOB,
           });
+          edcRows.push({
+            EDCSubjNo: subjA, EDCVisit: ev.visit, Timepoint: ev.timepoint,
+            PKAccessionNo: sharedAcc, SampleNotDone: "", CollectionDate: collectionDate, CollectionTime: manifestTime,
+          });
           continue;
         }
 
@@ -158,6 +208,10 @@
           AccessionNo: acc, CollectionDate: collectionDate, CollectionTime: manifestTime,
           SubjectSex: dem.manifestSex, SubjectDOB: dem.manifestDOB,
         });
+        edcRows.push({
+          EDCSubjNo: subjA, EDCVisit: ev.visit, Timepoint: ev.timepoint,
+          PKAccessionNo: edcAccessionFor(n, ev, acc), SampleNotDone: "", CollectionDate: collectionDate, CollectionTime: manifestTime,
+        });
         labRows.push({
           LabPatientID: subjB, VisitName: labVisit, Analyte: labType,
           AccessionNumber: accLabFormatted, ReceivedDate: collectionDate, DrawTime: labTime,
@@ -166,7 +220,7 @@
       }
     }
 
-    return { manifestHeaders, manifestRows, labHeaders, labRows, samplePlan };
+    return { manifestHeaders, manifestRows, labHeaders, labRows, edcHeaders, edcRows, samplePlan };
   }
 
   const P21ReconDemo = { buildDemoData };

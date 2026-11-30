@@ -3,7 +3,7 @@
 <head>
 <meta charset="UTF-8">
 <meta name="viewport" content="width=device-width, initial-scale=1.0">
-<title>P21 Reconciliation — Proof of Concept</title>
+<title>P21 Reconciliation</title>
 <script src="https://cdnjs.cloudflare.com/ajax/libs/xlsx/0.18.5/xlsx.full.min.js"></script>
 <style>
   :root {
@@ -50,7 +50,7 @@
   .keyrow .arrow { color: var(--gray); }
   .score-bar-wrap { width: 90px; height: 8px; background: #eef1f5; border-radius: 4px; overflow: hidden; display: inline-block; vertical-align: middle; margin-right: 6px;}
   .score-bar { height: 8px; background: var(--blue); }
-  .summary-grid { display: grid; grid-template-columns: repeat(6, 1fr); gap: 10px; margin-top: 12px; }
+  .summary-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(120px, 1fr)); gap: 10px; margin-top: 12px; }
   .summary-cell { background: #f7f9fb; border: 1px solid var(--border); border-radius: 8px; padding: 12px; text-align: center; }
   .summary-cell .num { font-size: 22px; font-weight: 700; color: var(--navy); }
   .summary-cell .lbl { font-size: 11px; color: var(--gray); margin-top: 2px; }
@@ -66,6 +66,7 @@
   .tol-cell input[type="number"] { width: 60px; }
   .tol-unit { font-size: 11px; color: var(--gray); }
   .field-row.header-row { font-size: 11px; color: var(--gray); font-weight: 600; }
+  .field-row .claim-note { grid-column: 1 / -1; color: var(--amber); }
   .banner { background: var(--lightblue); border: 1px solid #b9d3ef; border-radius: 8px; padding: 10px 14px; font-size: 12.5px; color: var(--navy); margin-bottom: 16px; }
   .small { font-size: 11.5px; color: var(--gray); }
   .plan-table input { width: 100%; border: 1px solid var(--border); border-radius: 4px; padding: 3px 5px; font-size: 12px; }
@@ -75,8 +76,8 @@
 <body>
 
 <header>
-  <h1>P21 Reconciliation — Proof of Concept</h1>
-  <p>Reconciles a sample manifest / EDC extract against lab or vendor data — key matching, demographic cross-checks, and expected-sample validation.
+  <h1>P21 Reconciliation</h1>
+  <p>Reconciles a sample manifest, lab/vendor data, and (optionally) an EDC extract — tiered key matching across up to three sources, field cross-checks, expected-sample validation, and a single per-sample Reconciliation status and Query text.
   Everything below runs in this browser tab only: files are parsed in memory, nothing is uploaded, stored, or sent anywhere. Close the tab and it's gone.</p>
 </header>
 
@@ -85,8 +86,8 @@
 
   <!-- STEP 1: LOAD DATA -->
   <section class="card" id="step1">
-    <h2>Step 1 — Load your two data sources</h2>
-    <p class="hint">Upload any CSV or Excel file for each side. Column names don't need to match — the next step figures that out for you. Or click "Load Demo Data" to try it instantly with a synthetic manifest-vs-lab dataset.</p>
+    <h2>Step 1 — Load your data sources</h2>
+    <p class="hint">Upload any CSV or Excel file for each side. Column names don't need to match — the next step figures that out for you. Source C (e.g. EDC) is optional — leave it empty to reconcile just two sources, exactly as before. Or click "Load Demo Data" to try it instantly with a synthetic 3-source PK dataset.</p>
     <div class="cols2">
       <div class="upload-box">
         <label class="title">Source A</label>
@@ -101,6 +102,13 @@
         <div class="file-status" id="statusB"></div>
       </div>
     </div>
+    <div class="upload-box" style="margin-top:14px;">
+      <label class="title">Source C <span class="small">(optional — third source, e.g. EDC)</span></label>
+      <input type="text" id="labelC" value="EDC Data">
+      <input type="file" id="fileC" accept=".csv,.xlsx,.xls">
+      <div class="file-status" id="statusC"></div>
+      <button class="btn secondary" id="clearFileCBtn" style="margin-top:8px; display:none;">Remove Source C</button>
+    </div>
     <div class="btn-row">
       <button class="btn secondary" id="loadDemoBtn">Load Demo Data</button>
       <button class="btn" id="toStep2Btn" disabled>Next: Review Suggested Keys →</button>
@@ -110,37 +118,68 @@
   <!-- STEP 2: KEYS -->
   <section class="card" id="step2" style="display:none">
     <h2>Step 2 — Confirm the matching keys</h2>
-    <p class="hint">Ranked by actual value overlap between the two files (not just column-name similarity) — the strongest evidence that two columns really are the same identifier.</p>
-    <div id="rankedPairsTable"></div>
 
-    <h2 style="margin-top:22px;">Primary key</h2>
-    <p class="hint">This should be the sample-level identifier (barcode / accession number) — the value that travels unchanged across sites, labs, and vendors regardless of how subject IDs are formatted.</p>
+    <h2 style="margin-top:4px; font-size:14.5px;" id="stage1Heading">Merge 1</h2>
+    <p class="hint">Primary key: the sample-level identifier (barcode / accession number) — the value that travels unchanged across sites, labs, and vendors regardless of how subject IDs are formatted.</p>
     <div class="keyrow">
       <label>Source A column:</label> <select id="primaryA"></select>
       <span class="arrow">↔</span>
       <label>Source B column:</label> <select id="primaryB"></select>
       <span id="primaryScoreNote" class="note"></span>
     </div>
+    <div id="primaryHealthNote" class="small" style="margin-bottom:6px;"></div>
 
-    <h2 style="margin-top:22px;">Fallback key <span class="small">(optional — used only when the primary key is blank on a record)</span></h2>
-    <div class="keyrow"><label style="width:80px">Subject:</label><select id="fbSubjA"></select><span class="arrow">↔</span><select id="fbSubjB"></select></div>
-    <div class="keyrow"><label style="width:80px">Visit:</label><select id="fbVisitA"></select><span class="arrow">↔</span><select id="fbVisitB"></select></div>
-    <div class="keyrow"><label style="width:80px">Sample type:</label><select id="fbTypeA"></select><span class="arrow">↔</span><select id="fbTypeB"></select></div>
-    <p class="small">Note: if subject-ID nomenclature genuinely differs between sources (site-formatted vs. lab-formatted, no shared crosswalk), the fallback key will legitimately rescue nothing — that's expected, and is itself evidence that accession-ID matching isn't optional here.</p>
+    <p class="hint" style="margin-top:16px;">Fallback key <span class="small">(optional — used only when the primary key is blank or doesn't match on a record). Add whatever combination of columns makes a sample unique here — e.g. Subject + Visit + Sample type, Subject + Visit + Timepoint, or Subject + Collection date + Collection time.</span></p>
+    <div id="fb1Rows"></div>
+    <button class="btn secondary" id="addFb1Btn" style="margin-top:4px; padding:4px 10px; font-size:12px;">+ Add key component</button>
+    <p class="small">If subject-ID nomenclature genuinely differs between sources, the fallback key will legitimately rescue nothing — that's expected, and is itself evidence that accession-ID matching isn't optional here.</p>
+
+    <div id="stage2Block" style="display:none; margin-top:24px; border-top:1px solid var(--border); padding-top:18px;">
+      <h2 style="font-size:14.5px;" id="stage2Heading">Merge 2</h2>
+      <p class="hint">The result of Merge 1, matched against Source C. Many real keys need more than one column at once (e.g. accession number + timepoint) — add as many components as needed for both the primary and fallback key here.</p>
+      <div class="small" style="font-weight:600; margin-bottom:4px;">Primary key</div>
+      <div id="pk2Rows"></div>
+      <button class="btn secondary" id="addPk2Btn" style="margin-top:4px; padding:4px 10px; font-size:12px;">+ Add key component</button>
+      <div class="small" style="font-weight:600; margin:14px 0 4px;">Fallback key <span class="small" style="font-weight:400;">(optional)</span></div>
+      <div id="fb2Rows"></div>
+      <button class="btn secondary" id="addFb2Btn" style="margin-top:4px; padding:4px 10px; font-size:12px;">+ Add key component</button>
+
+      <div class="keyrow" style="margin-top:16px;">
+        <label>"Not done" flag column <span class="small">(optional)</span>:</label>
+        <select id="notDoneCol"></select>
+        <label>Value meaning not done:</label>
+        <input type="text" id="notDoneValue" value="Y" style="width:60px;">
+      </div>
+      <p class="small">When set, a sample confirmed "not done" in Source C and genuinely absent from both other sources gets status <strong>Not applicable</strong> instead of <strong>No</strong> — otherwise the engine only ever distinguishes Yes/No, since it can't tell "intentionally not collected" from "missing" without this flag.</p>
+    </div>
+
+    <details style="margin-top:22px;">
+      <summary class="small" style="cursor:pointer; font-weight:600;">Reference: candidate column pairs by value overlap</summary>
+      <p class="hint" style="margin-top:8px;">Informational only — not used to build the keys above. Ranked by actual value overlap between the two files, to help you spot candidates.</p>
+      <div id="rankedPairsTable"></div>
+    </details>
 
     <div class="btn-row">
       <button class="btn secondary" id="backTo1">← Back</button>
-      <button class="btn" id="toStep3Btn">Next: Map Demographic Fields →</button>
+      <button class="btn" id="toStep3Btn">Next: Map Fields to Cross-Check →</button>
     </div>
   </section>
 
   <!-- STEP 3: FIELD MAPPING -->
   <section class="card" id="step3" style="display:none">
     <h2>Step 3 — Fields to cross-check</h2>
-    <p class="hint">Suggested from column names/categories. Uncheck anything irrelevant, adjust tolerance where a small difference is acceptable (days for date, minutes for datetime/time), or add your own.</p>
+    <p class="hint">Suggested from column names/categories. Uncheck anything irrelevant, adjust tolerance where a small difference is acceptable (days for date, minutes for datetime/time), or add your own. A field reused from a key (shown in amber below) isn't blocked — just worth a second look.</p>
     <div class="field-row header-row"><span></span><span>Label</span><span>Source A column</span><span>Source B column</span><span>Type</span><span>Tolerance</span></div>
     <div id="fieldRows"></div>
     <button class="btn secondary" id="addFieldBtn" style="margin-top:8px;">+ Add field</button>
+
+    <div id="stage2FieldBlock" style="display:none; margin-top:22px; border-top:1px solid var(--border); padding-top:16px;">
+      <h2 id="stage2FieldHeading" style="font-size:14.5px;">Stage 2 cross-check</h2>
+      <div class="field-row header-row"><span></span><span>Label</span><span>Merge 1 result column</span><span>Source C column</span><span>Type</span><span>Tolerance</span></div>
+      <div id="fieldRows2"></div>
+      <button class="btn secondary" id="addFieldBtn2" style="margin-top:8px;">+ Add field</button>
+    </div>
+
     <div class="btn-row">
       <button class="btn secondary" id="backTo2">← Back</button>
       <button class="btn" id="runReconBtn">Run Reconciliation →</button>
@@ -150,18 +189,15 @@
   <!-- STEP 4: RESULTS -->
   <section class="card" id="step4" style="display:none">
     <h2>Step 4 — Reconciliation results</h2>
+    <div class="keyrow">
+      <label>Analyst / run by:</label>
+      <input type="text" id="analystName" placeholder="(your name or ID)" style="width:200px;">
+    </div>
+    <div class="small" id="reportHeaderNote" style="margin-bottom:10px;"></div>
     <div class="summary-grid" id="summaryGrid"></div>
 
-    <div class="tabs" id="resultTabs">
-      <div class="tab active" data-tab="matched">Matched</div>
-      <div class="tab" data-tab="missingB">Missing in Source B</div>
-      <div class="tab" data-tab="missingA">Missing in Source A</div>
-      <div class="tab" data-tab="dupes">Duplicate Keys</div>
-    </div>
-    <div class="tabpanel active" id="panel-matched"></div>
-    <div class="tabpanel" id="panel-missingB"></div>
-    <div class="tabpanel" id="panel-missingA"></div>
-    <div class="tabpanel" id="panel-dupes"></div>
+    <p class="hint" style="margin-top:16px;">One row per sample — every loaded source's columns, a computed Reconciliation status, Query text listing every issue found, and a Merge flag showing how each stage resolved. Run Step 5 and come back to see expected-sample gaps folded in here too.</p>
+    <div id="unifiedResultsTable" style="overflow-x:auto;"></div>
 
     <div class="btn-row">
       <button class="btn secondary" id="backTo3">← Back</button>
@@ -228,7 +264,7 @@
   </section>
 </div>
 
-<footer>P21 Reconciliation POC — client-side only, no backend, no data persistence. Built for internal design discussion.</footer>
+<footer>P21 Reconciliation — client-side only, no backend, no data persistence. Configuration (keys, mappings, plan) is not saved between sessions yet — see README for what's planned next.</footer>
 
 <script>
 /* =====================  core.js  ===================== */
@@ -397,18 +433,41 @@
 
     const primary = pairs[0] || null;
 
-    // fallback: best pair within SUBJECT, VISIT, SAMPLETYPE categories (excluding the primary's columns)
+    // Fallback key: suggested as a generic, editable list of components rather
+    // than fixed roles, since the right combination genuinely varies — Subject +
+    // Visit + Sample type is common, but Subject + Visit + Timepoint or Subject +
+    // Collection date + Collection time are equally valid depending on the study
+    // and the source pair being merged. SUBJECT/VISIT/SAMPLETYPE are just a
+    // sensible default starting point (the three categories most likely to make a
+    // composite key), not a hardcoded requirement — the UI lets the user add,
+    // remove, or relabel components freely from here.
     function bestOfCategory(cat) {
       const candidates = pairs.filter((p) => p.category === cat && p !== primary);
       return candidates[0] || null;
     }
-    const fallback = {
-      subject: bestOfCategory("SUBJECT"),
-      visit: bestOfCategory("VISIT"),
-      sampleType: bestOfCategory("SAMPLETYPE"),
-    };
+    const fallbackComponents = [];
+    [["SUBJECT", "Subject"], ["VISIT", "Visit"], ["SAMPLETYPE", "Sample type"]].forEach(([cat, label]) => {
+      const p = bestOfCategory(cat);
+      if (p) fallbackComponents.push({ label, colA: p.colA, colB: p.colB, normVariant: "trim-upper" });
+    });
+    const fallback = { components: fallbackComponents };
 
     return { profA, profB, rankedPairs: pairs.slice(0, 10), primary, fallback };
+  }
+
+  // ---------- key health (blank/duplicate pre-check, before committing to a key) ----------
+  function keyHealthCheck(rows, col) {
+    if (!col) return { blankCount: 0, duplicateCount: 0, duplicateValues: [], totalRows: rows.length };
+    const counts = new Map();
+    let blankCount = 0;
+    rows.forEach((r) => {
+      const v = r[col] === undefined || r[col] === null ? "" : String(r[col]).trim();
+      if (!v) { blankCount++; return; }
+      const k = v.toUpperCase();
+      counts.set(k, (counts.get(k) || 0) + 1);
+    });
+    const duplicateValues = [...counts.entries()].filter(([, n]) => n > 1).map(([v]) => v);
+    return { blankCount, duplicateCount: duplicateValues.length, duplicateValues, totalRows: rows.length };
   }
 
   // ---------- reconciliation ----------
@@ -592,16 +651,64 @@
     return { status: a.toUpperCase() === b.toUpperCase() ? "match" : "mismatch" };
   }
 
+  // fallbackKey: { components: [{ label, colA, colB, normVariant }] } — an ordered,
+  // user-editable list rather than fixed Subject/Visit/Sample-type roles, since the
+  // right combination genuinely varies by study and by which two sources are being
+  // merged (Subject+Visit+Timepoint and Subject+Collection date+Collection time are
+  // both real examples, not just Subject+Visit+Sample type). Components are joined
+  // with "|" after normalizing each with its own chosen variant (default trim-upper).
+  // Deliberately NOT offered: date/datetime/time/contains as a component's comparison
+  // — a fallback key is still an *identity* key, so it stays restricted to the same
+  // strict normalized-equality variants as the primary key, for the same reason
+  // "contains" is barred from identity matching elsewhere in this file: a tolerant
+  // match here risks silently linking two different subjects' records.
+  function keyComponentsLabel(components) {
+    return components.map((c) => c.label).join(" + ");
+  }
+  function compositeNorm(row, components, side) {
+    return components.map((c) => {
+      const col = side === "A" ? c.colA : c.colB;
+      const normFn = normFnFor(c.normVariant || "trim-upper");
+      return normFn(row[col]);
+    }).join("|");
+  }
+  // Accepts either the simple single-column shape ({colA,colB,normVariant}, the
+  // common case — a single barcode/accession column) or the composite shape
+  // ({components:[...]}, needed when the "unique key" genuinely requires more
+  // than one variable, e.g. EDC's accession-number-+-timepoint key, which has no
+  // single column that's unique on its own). Both end up as a components list so
+  // buildIndex/duplicate-detection/matching all go through one code path.
+  function normalizeKeySpec(keySpec, defaultLabel) {
+    if (!keySpec) return [];
+    if (keySpec.components) return keySpec.components.filter((c) => c.colA && c.colB);
+    if (keySpec.colA && keySpec.colB) return [{ label: defaultLabel || "Key", colA: keySpec.colA, colB: keySpec.colB, normVariant: keySpec.normVariant }];
+    return [];
+  }
+  function buildCompositeIndex(rows, components, side) {
+    const idx = new Map();
+    rows.forEach((row, i) => {
+      const key = compositeNorm(row, components, side);
+      if (!key.replace(/\|/g, "")) return; // every component blank — not a usable key
+      if (!idx.has(key)) idx.set(key, []);
+      idx.get(key).push(i);
+    });
+    return idx;
+  }
+
   function reconcile(opts) {
     const { rowsA, rowsB, primaryKey, fallbackKey, demographicMappings = [] } = opts;
-    const normFn = normFnFor(primaryKey.normVariant);
-    const idxA = buildIndex(rowsA, primaryKey.colA, normFn);
-    const idxB = buildIndex(rowsB, primaryKey.colB, normFn);
+    const primaryComponents = normalizeKeySpec(primaryKey, "Primary key");
+    const hasPrimary = primaryComponents.length > 0;
+    const idxA = hasPrimary ? buildCompositeIndex(rowsA, primaryComponents, "A") : new Map();
+    const idxB = hasPrimary ? buildCompositeIndex(rowsB, primaryComponents, "B") : new Map();
 
     const matchedHigh = [];
     const duplicates = [];
     const unmatchedAIdx = new Set(rowsA.map((_, i) => i));
     const unmatchedBIdx = new Set(rowsB.map((_, i) => i));
+    const primaryKeyLabel = hasPrimary
+      ? (primaryKey.components ? keyComponentsLabel(primaryComponents) : `${primaryKey.colA} / ${primaryKey.colB}`)
+      : null;
 
     for (const [key, aIdxs] of idxA.entries()) {
       if (aIdxs.length > 1) duplicates.push({ side: "A", key, count: aIdxs.length, rows: aIdxs });
@@ -616,25 +723,26 @@
         label: m.label,
         ...compareField(rowA[m.colA], rowB[m.colB], m.type, m.toleranceDays),
       }));
-      matchedHigh.push({ key, rowA, rowB, confidence: "high", fieldResults });
+      matchedHigh.push({ key, rowA, rowB, confidence: "high", keyLabel: primaryKeyLabel, fieldResults });
     }
 
     // tiered fallback match on remaining unmatched rows
     const matchedLow = [];
-    if (fallbackKey && fallbackKey.subject && fallbackKey.visit) {
-      const fbNorm = (row, subjCol, visitCol, stCol) =>
-        [normTrimUpper(row[subjCol]), normTrimUpper(row[visitCol]), stCol ? normTrimUpper(row[stCol]) : ""].join("|");
-
+    const components = normalizeKeySpec(fallbackKey, "Fallback key");
+    if (components.length >= 1) {
+      const keyLabel = keyComponentsLabel(components);
       const remA = [...unmatchedAIdx];
       const remB = [...unmatchedBIdx];
       const fbIdxA = new Map();
       remA.forEach((i) => {
-        const k = fbNorm(rowsA[i], fallbackKey.subject.colA, fallbackKey.visit.colA, fallbackKey.sampleType && fallbackKey.sampleType.colA);
+        const k = compositeNorm(rowsA[i], components, "A");
+        if (!k.replace(/\|/g, "")) return; // every component blank — not a usable key
         if (!fbIdxA.has(k)) fbIdxA.set(k, []);
         fbIdxA.get(k).push(i);
       });
       remB.forEach((i) => {
-        const k = fbNorm(rowsB[i], fallbackKey.subject.colB, fallbackKey.visit.colB, fallbackKey.sampleType && fallbackKey.sampleType.colB);
+        const k = compositeNorm(rowsB[i], components, "B");
+        if (!k.replace(/\|/g, "")) return;
         if (fbIdxA.has(k)) {
           const aList = fbIdxA.get(k);
           if (aList.length) {
@@ -646,7 +754,7 @@
               label: m.label,
               ...compareField(rowA[m.colA], rowB[m.colB], m.type, m.toleranceDays),
             }));
-            matchedLow.push({ key: k, rowA, rowB, confidence: "low", note: "matched via fallback subject/visit key — verify identity", fieldResults });
+            matchedLow.push({ key: k, rowA, rowB, confidence: "low", keyLabel, note: `matched via fallback key (${keyLabel}) — verify identity`, fieldResults });
           }
         }
       });
@@ -669,6 +777,66 @@
       },
       matchedHigh, matchedLow, missingInB, missingInA, duplicates,
     };
+  }
+
+  // ---------- chaining a stage result into a flat row list for a further merge ----------
+  // Turns a reconcile() result (A x B) into a single flat row list usable as the
+  // "left" side of a second reconcile() call against a third source (e.g. EDC).
+  // Each flattened row merges whatever fields exist (B's values first, then A's on
+  // top so A — typically the more specific/site-entered source — wins on any
+  // overlapping column name), plus hidden provenance fields (double-underscore
+  // prefixed, so they can never collide with a real header and never appear in any
+  // column-selection dropdown) carrying the original rowA/rowB and how stage 1
+  // resolved, so the final per-sample view can still show every source's columns
+  // and build an accurate Merge flag across both stages.
+  function flattenStageResult(stageResult, stageLabel) {
+    const flat = [];
+    stageResult.matchedHigh.concat(stageResult.matchedLow).forEach((m) => {
+      flat.push({
+        ...(m.rowB || {}), ...(m.rowA || {}),
+        __stage_rowA: m.rowA, __stage_rowB: m.rowB,
+        __stage_flags: [{ stage: stageLabel, method: m.confidence === "high" ? "primary key" : "fallback key", keyLabel: m.keyLabel }],
+        __stage_fieldResults: m.fieldResults,
+        __stage_key: m.key,
+      });
+    });
+    stageResult.missingInB.forEach((e) => { // present in A only
+      flat.push({ ...e.row, __stage_rowA: e.row, __stage_rowB: null, __stage_flags: [{ stage: stageLabel, method: "unmatched", keyLabel: null }], __stage_fieldResults: [], __stage_key: null });
+    });
+    stageResult.missingInA.forEach((e) => { // present in B only
+      flat.push({ ...e.row, __stage_rowA: null, __stage_rowB: e.row, __stage_flags: [{ stage: stageLabel, method: "unmatched", keyLabel: null }], __stage_fieldResults: [], __stage_key: null });
+    });
+    return flat;
+  }
+
+  // ---------- per-sample Reconciliation status + Query text + Merge flag ----------
+  // opts: { present: [{label, present: bool}], fieldResults: [{label,status,...}],
+  //         expectedFindings: [string], duplicate: bool, mergeFlags: [{stage,method,keyLabel}],
+  //         notApplicable: bool (true only when an explicit "not done, and absent everywhere
+  //         else" signal was configured and confirmed — never guessed) }
+  // Deliberately conservative: status is "Not applicable" only when the caller has
+  // positively confirmed that signal (e.g. an EDC "sample not done" flag); otherwise
+  // the engine only ever distinguishes Yes/No, which is honest given what it can
+  // actually know without that flag configured.
+  function computeStatusAndQuery(opts) {
+    const { present = [], fieldResults = [], expectedFindings = [], duplicate = false, mergeFlags = [], notApplicable = false } = opts;
+    const queries = [];
+    present.forEach((p) => { if (!p.present) queries.push(`Missing in ${p.label}`); });
+    fieldResults.forEach((f) => {
+      if (f.status === "mismatch") queries.push(`${f.label} mismatch`);
+    });
+    expectedFindings.forEach((msg) => queries.push(msg));
+    if (duplicate) queries.push("Duplicate key on at least one source — verify manually");
+
+    let status;
+    if (notApplicable) status = "Not applicable";
+    else status = queries.length === 0 ? "Yes" : "No";
+
+    const mergeFlagText = mergeFlags
+      .map((f) => f.keyLabel ? `${f.stage}: ${f.method} (${f.keyLabel})` : `${f.stage}: ${f.method}`)
+      .join("; ");
+
+    return { status, queryText: queries.join("; "), mergeFlagText };
   }
 
   // ---------- expected-sample reconciliation ----------
@@ -786,6 +954,7 @@
     suggestKeys, reconcile, expectedSampleCheck, compareField,
     parseCalendarDate, calendarDateToEpochDay, containsMatch,
     parseDateTime, parseTimeOfDay, dateTimeToEpochMinutes,
+    keyHealthCheck, flattenStageResult, computeStatusAndQuery,
   };
 
   if (typeof module !== "undefined" && module.exports) module.exports = P21Recon;
@@ -871,11 +1040,36 @@
   function buildDemoData() {
     const manifestHeaders = ["SiteSubjNo", "Cohort", "VisitLabel", "SpecimenType", "Timepoint", "AccessionNo", "CollectionDate", "CollectionTime", "SubjectSex", "SubjectDOB"];
     const labHeaders = ["LabPatientID", "VisitName", "Analyte", "AccessionNumber", "ReceivedDate", "DrawTime", "Sex", "DOB"];
+    // EDC (Source C — optional third source, mirroring the real process's "accession
+    // number + timepoint" unique key). EDC and the Sample Manifest share the same
+    // Visit/Timepoint vocabulary and site-formatted subject ID, since both are
+    // site-entered/derived the same way — it's specifically the lab/vendor file
+    // that uses different naming, which is the harmonization problem the rest of
+    // this demo already exercises. PKAccessionNo is EDC's own record of the
+    // accession number issued for that sample (normally identical to the
+    // manifest's AccessionNo for the same physical draw).
+    const edcHeaders = ["EDCSubjNo", "EDCVisit", "Timepoint", "PKAccessionNo", "SampleNotDone", "CollectionDate", "CollectionTime"];
 
     const manifestRows = [];
     const labRows = [];
+    const edcRows = [];
     let accessionSeq = 100000;
     const nextAccession = () => "PK" + String(accessionSeq++).padStart(6, "0");
+    // Deliberate EDC-side data-entry error: subject 4's WEEK 4 PK Trough accession
+    // number is transposed in EDC relative to what the manifest/lab actually used.
+    // Stage 2's primary key (accession + timepoint) will miss this record; it
+    // should be rescued by Stage 2's fallback key (Subject + Visit + Timepoint)
+    // instead — proving the same tiered primary-then-fallback design that already
+    // works for Stage 1 also works for the EDC merge.
+    function edcAccessionFor(n, ev, realAcc) {
+      if (n === 4 && ev.visit === "WEEK 4" && ev.sampleType === "PK Trough") {
+        // Flip a middle digit to a value well outside the real PK100000-PK100199
+        // sequence used by this demo, so the deliberate typo can never coincide
+        // with another subject's genuine accession number.
+        return realAcc.slice(0, 3) + "9" + realAcc.slice(4);
+      }
+      return realAcc;
+    }
 
     function demographicsFor(n) {
       const baseSex = n % 2 === 0 ? "F" : "M";
@@ -895,9 +1089,20 @@
       const dem = demographicsFor(n);
 
       for (const ev of events) {
-        // Subject 3: entire WEEK 8 / PK Trough sample never happened (gap in both sources)
-        if (n === 3 && ev.visit === "WEEK 8" && ev.sampleType === "PK Trough") continue;
-        // Subject 15: dropout after WEEK 4 — no WEEK 8 samples at all
+        // Subject 3: entire WEEK 8 / PK Trough sample never happened (gap in both the
+        // manifest and the lab). EDC still carries a record of it, correctly flagged
+        // "not done" — this is the one case where the engine can tell "genuinely not
+        // applicable" apart from "missing, unconfirmed" (contrast with subject 15 below).
+        if (n === 3 && ev.visit === "WEEK 8" && ev.sampleType === "PK Trough") {
+          edcRows.push({
+            EDCSubjNo: subjA, EDCVisit: ev.visit, Timepoint: ev.timepoint,
+            PKAccessionNo: "", SampleNotDone: "Y", CollectionDate: "", CollectionTime: "",
+          });
+          continue;
+        }
+        // Subject 15: dropout after WEEK 4 — no WEEK 8 data anywhere, not even an EDC
+        // "not done" flag. A realistic, messier case: nobody confirmed it, so it stays
+        // a flagged gap rather than a confirmed not-applicable.
         if (n === 15 && ev.visit === "WEEK 8") continue;
 
         const manifestVisit = ev.visit;
@@ -914,6 +1119,7 @@
         // but with no shared key the two records can never be linked automatically.
         // (Only Cohort A subjects reach this branch, since only Cohort A has a Peak event.)
         if (n === 7 && ev.visit === "WEEK 4" && ev.sampleType === "PK Peak") {
+          const labAcc = nextAccession();
           manifestRows.push({
             SiteSubjNo: subjA, Cohort: cohort, VisitLabel: manifestVisit, SpecimenType: manifestType, Timepoint: ev.timepoint,
             AccessionNo: "", CollectionDate: collectionDate, CollectionTime: manifestTime,
@@ -921,8 +1127,17 @@
           });
           labRows.push({
             LabPatientID: subjB, VisitName: labVisit, Analyte: labType,
-            AccessionNumber: nextAccession(), ReceivedDate: collectionDate, DrawTime: labTime,
+            AccessionNumber: labAcc, ReceivedDate: collectionDate, DrawTime: labTime,
             Sex: dem.labSex, DOB: dem.labDOB,
+          });
+          // EDC still has its own record of the accession (it comes from the lab's
+          // report back to the site, not from the manifest), but since the manifest
+          // row that Stage 1 produces for this gap carries none of EDC's expected
+          // merge-key columns, this is a genuine data gap Stage 2 can't retroactively
+          // resolve either — a realistic limit worth keeping, not engineering around.
+          edcRows.push({
+            EDCSubjNo: subjA, EDCVisit: ev.visit, Timepoint: ev.timepoint,
+            PKAccessionNo: labAcc, SampleNotDone: "", CollectionDate: collectionDate, CollectionTime: manifestTime,
           });
           continue;
         }
@@ -941,6 +1156,10 @@
             AccessionNumber: sharedAcc, ReceivedDate: collectionDate, DrawTime: labTime,
             Sex: dem.labSex, DOB: dem.labDOB,
           });
+          edcRows.push({
+            EDCSubjNo: subjA, EDCVisit: ev.visit, Timepoint: ev.timepoint,
+            PKAccessionNo: sharedAcc, SampleNotDone: "", CollectionDate: collectionDate, CollectionTime: manifestTime,
+          });
           continue;
         }
 
@@ -953,6 +1172,10 @@
           AccessionNo: acc, CollectionDate: collectionDate, CollectionTime: manifestTime,
           SubjectSex: dem.manifestSex, SubjectDOB: dem.manifestDOB,
         });
+        edcRows.push({
+          EDCSubjNo: subjA, EDCVisit: ev.visit, Timepoint: ev.timepoint,
+          PKAccessionNo: edcAccessionFor(n, ev, acc), SampleNotDone: "", CollectionDate: collectionDate, CollectionTime: manifestTime,
+        });
         labRows.push({
           LabPatientID: subjB, VisitName: labVisit, Analyte: labType,
           AccessionNumber: accLabFormatted, ReceivedDate: collectionDate, DrawTime: labTime,
@@ -961,7 +1184,7 @@
       }
     }
 
-    return { manifestHeaders, manifestRows, labHeaders, labRows, samplePlan };
+    return { manifestHeaders, manifestRows, labHeaders, labRows, edcHeaders, edcRows, samplePlan };
   }
 
   const P21ReconDemo = { buildDemoData };
@@ -987,15 +1210,21 @@
   const STEP_LABELS = ["1. Load Data", "2. Confirm Keys", "3. Field Mapping", "4. Results", "5. Expected Sample"];
 
   const state = {
-    fileA: null, fileB: null,
+    fileA: null, fileB: null, fileC: null,
     suggestion: null,
     primaryKey: null,
-    fallbackKey: null,
+    fallbackKey: { components: [] },
+    primaryKey2: { components: [] },
+    fallbackKey2: { components: [] },
     fieldRows: [],
+    fieldRows2: [],
     reconResult: null,
+    stage2Result: null,
+    finalRecords: null,
     samplePlan: [],
     valueAliases: [],
     planImport: null,
+    analystName: "",
   };
 
   function renderStepper(active) {
@@ -1096,17 +1325,37 @@
       checkStep1Ready();
     }).catch((err) => { $("statusB").textContent = "Error: " + err.message; $("statusB").style.color = "#c0392b"; });
   });
+  $("fileC").addEventListener("change", (e) => {
+    const f = e.target.files[0];
+    if (!f) return;
+    parseFile(f).then((parsed) => {
+      state.fileC = { label: $("labelC").value || "Source C", headers: parsed.headers, rows: parsed.rows };
+      $("statusC").textContent = `Loaded ${parsed.rows.length} rows, ${parsed.headers.length} columns.`;
+      $("clearFileCBtn").style.display = "inline-block";
+      checkStep1Ready();
+    }).catch((err) => { $("statusC").textContent = "Error: " + err.message; $("statusC").style.color = "#c0392b"; });
+  });
+  $("clearFileCBtn").addEventListener("click", () => {
+    state.fileC = null;
+    $("fileC").value = "";
+    $("statusC").textContent = "";
+    $("clearFileCBtn").style.display = "none";
+  });
 
   $("loadDemoBtn").addEventListener("click", () => {
     const demo = P21ReconDemo.buildDemoData();
     $("labelA").value = "Sample Manifest (site-entered)";
     $("labelB").value = "Lab / Vendor Data";
+    $("labelC").value = "EDC Data";
     state.fileA = { label: $("labelA").value, headers: demo.manifestHeaders, rows: demo.manifestRows };
     state.fileB = { label: $("labelB").value, headers: demo.labHeaders, rows: demo.labRows };
+    state.fileC = { label: $("labelC").value, headers: demo.edcHeaders, rows: demo.edcRows };
     state.samplePlan = demo.samplePlan.map((p) => ({ ...p }));
     state.valueAliases = [];
     $("statusA").textContent = `Loaded ${demo.manifestRows.length} rows, ${demo.manifestHeaders.length} columns (demo data).`;
     $("statusB").textContent = `Loaded ${demo.labRows.length} rows, ${demo.labHeaders.length} columns (demo data).`;
+    $("statusC").textContent = `Loaded ${demo.edcRows.length} rows, ${demo.edcHeaders.length} columns (demo data).`;
+    $("clearFileCBtn").style.display = "inline-block";
     checkStep1Ready();
   });
 
@@ -1119,11 +1368,122 @@
       `<option value="${esc(h)}" ${h === selected ? "selected" : ""}>${esc(h)}</option>`).join("");
   }
 
+  // ---- claimed-column tracking (Step 2 + Step 3, Stage 1 only — see README for
+  // the Stage 2 limitation): warns rather than blocks when a column already used
+  // for one role is picked again for another, per the assessment's recommendation.
+  function computeClaimedColumns() {
+    const claims = { A: new Map(), B: new Map() };
+    function claim(side, col, role) {
+      if (!col) return;
+      const m = claims[side];
+      if (!m.has(col)) m.set(col, []);
+      m.get(col).push(role);
+    }
+    if (state.primaryKey && state.primaryKey.colA) claim("A", state.primaryKey.colA, "Primary key");
+    if (state.primaryKey && state.primaryKey.colB) claim("B", state.primaryKey.colB, "Primary key");
+    (state.fallbackKey.components || []).forEach((c) => {
+      if (c.colA) claim("A", c.colA, `Fallback: ${c.label || "key"}`);
+      if (c.colB) claim("B", c.colB, `Fallback: ${c.label || "key"}`);
+    });
+    (state.fieldRows || []).forEach((r) => {
+      if (r.colA) claim("A", r.colA, `Field: ${r.label}`);
+      if (r.colB) claim("B", r.colB, `Field: ${r.label}`);
+    });
+    return claims;
+  }
+  function updateClaimedWarnings() {
+    const claims = computeClaimedColumns();
+    const dedupe = (arr) => [...new Set(arr)];
+    document.querySelectorAll("#fb1Rows .keyrow[data-idx]").forEach((row) => {
+      const idx = Number(row.dataset.idx);
+      const c = state.fallbackKey.components[idx];
+      if (!c) return;
+      const self = `Fallback: ${c.label || "key"}`;
+      const msgs = dedupe([...(claims.A.get(c.colA) || []), ...(claims.B.get(c.colB) || [])].filter((m) => m !== self));
+      const note = row.querySelector(".claim-note");
+      if (note) note.textContent = msgs.length ? `⚠ also used as: ${msgs.join(", ")}` : "";
+    });
+    const pNote = $("primaryClaimNote");
+    if (pNote) {
+      const colA = $("primaryA").value, colB = $("primaryB").value;
+      const msgs = dedupe([...(claims.A.get(colA) || []), ...(claims.B.get(colB) || [])].filter((m) => m !== "Primary key"));
+      pNote.textContent = msgs.length ? `⚠ also used as: ${msgs.join(", ")}` : "";
+    }
+    document.querySelectorAll("#fieldRows .field-row[data-idx]").forEach((row) => {
+      const idx = Number(row.dataset.idx);
+      const r = state.fieldRows[idx];
+      if (!r) return;
+      const self = `Field: ${r.label}`;
+      const msgs = dedupe([...(claims.A.get(r.colA) || []), ...(claims.B.get(r.colB) || [])].filter((m) => m !== self));
+      const note = row.querySelector(".claim-note");
+      if (note) note.textContent = msgs.length ? `⚠ also: ${msgs.join(", ")}` : "";
+    });
+  }
+
+  // ---- generic key-component list (Key 1/Key 2/... rows), used for Stage 1's
+  // fallback key and, when Source C is loaded, Stage 2's primary + fallback keys.
+  function renderKeyComponentRows(containerId, components, headersLeft, headersRight) {
+    $(containerId).innerHTML = components.map((c, i) => `
+      <div class="keyrow" data-idx="${i}">
+        <input type="text" data-field="label" value="${esc(c.label)}" style="width:110px;">
+        <select data-field="colA">${headersLeft.map((h) => `<option value="${esc(h)}" ${h === c.colA ? "selected" : ""}>${esc(h)}</option>`).join("")}</select>
+        <span class="arrow">↔</span>
+        <select data-field="colB">${headersRight.map((h) => `<option value="${esc(h)}" ${h === c.colB ? "selected" : ""}>${esc(h)}</option>`).join("")}</select>
+        <button class="btn secondary removeKeyComponent" style="padding:3px 8px;">✕</button>
+        <span class="note claim-note"></span>
+      </div>`).join("");
+    updateClaimedWarnings();
+  }
+  function wireKeyComponentContainer(containerId, getComponents, rerender) {
+    const el = $(containerId);
+    if (el.dataset.wired) return;
+    el.dataset.wired = "1";
+    const handleEdit = (e) => {
+      const row = e.target.closest(".keyrow[data-idx]");
+      if (!row) return;
+      const field = e.target.dataset.field;
+      if (!field) return;
+      getComponents()[Number(row.dataset.idx)][field] = e.target.value;
+      updateClaimedWarnings();
+    };
+    el.addEventListener("input", handleEdit);
+    el.addEventListener("change", handleEdit);
+    el.addEventListener("click", (e) => {
+      if (!e.target.classList.contains("removeKeyComponent")) return;
+      const row = e.target.closest(".keyrow[data-idx]");
+      getComponents().splice(Number(row.dataset.idx), 1);
+      rerender();
+    });
+  }
+  wireKeyComponentContainer("fb1Rows", () => state.fallbackKey.components, () => renderKeyComponentRows("fb1Rows", state.fallbackKey.components, state.fileA.headers, state.fileB.headers));
+  $("addFb1Btn").addEventListener("click", () => {
+    state.fallbackKey.components.push({ label: `Key ${state.fallbackKey.components.length + 1}`, colA: state.fileA.headers[0], colB: state.fileB.headers[0], normVariant: "trim-upper" });
+    renderKeyComponentRows("fb1Rows", state.fallbackKey.components, state.fileA.headers, state.fileB.headers);
+  });
+
+  function stage1HeaderUnion() {
+    return [...new Set([...state.fileA.headers, ...state.fileB.headers])];
+  }
+  wireKeyComponentContainer("pk2Rows", () => state.primaryKey2.components, () => renderKeyComponentRows("pk2Rows", state.primaryKey2.components, stage1HeaderUnion(), state.fileC ? state.fileC.headers : []));
+  wireKeyComponentContainer("fb2Rows", () => state.fallbackKey2.components, () => renderKeyComponentRows("fb2Rows", state.fallbackKey2.components, stage1HeaderUnion(), state.fileC ? state.fileC.headers : []));
+  $("addPk2Btn").addEventListener("click", () => {
+    const headersC = state.fileC ? state.fileC.headers : [];
+    state.primaryKey2.components.push({ label: `Key ${state.primaryKey2.components.length + 1}`, colA: stage1HeaderUnion()[0], colB: headersC[0], normVariant: "trim-upper" });
+    renderKeyComponentRows("pk2Rows", state.primaryKey2.components, stage1HeaderUnion(), headersC);
+  });
+  $("addFb2Btn").addEventListener("click", () => {
+    const headersC = state.fileC ? state.fileC.headers : [];
+    state.fallbackKey2.components.push({ label: `Key ${state.fallbackKey2.components.length + 1}`, colA: stage1HeaderUnion()[0], colB: headersC[0], normVariant: "trim-upper" });
+    renderKeyComponentRows("fb2Rows", state.fallbackKey2.components, stage1HeaderUnion(), headersC);
+  });
+
   function populateStep2() {
     const s = P21Recon.suggestKeys(state.fileA.rows, state.fileA.headers, state.fileB.rows, state.fileB.headers);
     state.suggestion = s;
 
-    $("rankedPairsTable").innerHTML = `<table><tr><th>Source A column</th><th>Source B column</th><th>Score</th><th>Value overlap</th><th>Match method</th><th>Category</th></tr>` +
+    $("stage1Heading").textContent = `Merge 1: ${state.fileA.label} ↔ ${state.fileB.label}`;
+
+    $("rankedPairsTable").innerHTML = `<table><tr><th>${esc(state.fileA.label)} column</th><th>${esc(state.fileB.label)} column</th><th>Score</th><th>Value overlap</th><th>Match method</th><th>Category</th></tr>` +
       s.rankedPairs.map((p) => `<tr>
         <td>${esc(p.colA)}</td><td>${esc(p.colB)}</td>
         <td><span class="score-bar-wrap"><span class="score-bar" style="width:${Math.round(p.score * 100)}%"></span></span>${p.score.toFixed(2)}</td>
@@ -1134,34 +1494,77 @@
 
     fillSelect($("primaryA"), state.fileA.headers, s.primary ? s.primary.colA : "");
     fillSelect($("primaryB"), state.fileB.headers, s.primary ? s.primary.colB : "");
+    if (!document.getElementById("primaryClaimNote")) {
+      $("primaryScoreNote").insertAdjacentHTML("afterend", ` <span id="primaryClaimNote" class="note" style="color:var(--amber);"></span>`);
+    }
     updatePrimaryNote();
     $("primaryA").onchange = updatePrimaryNote;
     $("primaryB").onchange = updatePrimaryNote;
 
-    fillSelect($("fbSubjA"), state.fileA.headers, s.fallback.subject ? s.fallback.subject.colA : "");
-    fillSelect($("fbSubjB"), state.fileB.headers, s.fallback.subject ? s.fallback.subject.colB : "");
-    fillSelect($("fbVisitA"), state.fileA.headers, s.fallback.visit ? s.fallback.visit.colA : "");
-    fillSelect($("fbVisitB"), state.fileB.headers, s.fallback.visit ? s.fallback.visit.colB : "");
-    fillSelect($("fbTypeA"), state.fileA.headers, s.fallback.sampleType ? s.fallback.sampleType.colA : "");
-    fillSelect($("fbTypeB"), state.fileB.headers, s.fallback.sampleType ? s.fallback.sampleType.colB : "");
+    // Fallback key defaults to the suggestion's components but is otherwise a
+    // free-form, user-editable list — see renderKeyComponentRows above.
+    state.fallbackKey.components = (s.fallback.components || []).map((c) => ({ ...c }));
+    renderKeyComponentRows("fb1Rows", state.fallbackKey.components, state.fileA.headers, state.fileB.headers);
+
+    // Stage 2 (EDC merge) only appears when a third source was loaded.
+    if (state.fileC) {
+      $("stage2Block").style.display = "block";
+      $("stage2Heading").textContent = `Merge 2: Merge 1 result ↔ ${state.fileC.label}`;
+      const headersLeft = stage1HeaderUnion();
+      // Default guesses: a BARCODE-category column for the primary key's left
+      // side (the manifest/lab accession column most likely to also exist in
+      // EDC's own record of it), SUBJECT+VISIT for the fallback — matching the
+      // common real pattern (accession+timepoint primary, subject+visit+
+      // timepoint fallback) without hardcoding it as the only option.
+      const guessLeft = (cat) => headersLeft.find((h) => P21Recon.categoryForHeader(h).category === cat) || headersLeft[0];
+      const guessRight = (cat) => (state.fileC.headers.find((h) => P21Recon.categoryForHeader(h).category === cat) || state.fileC.headers[0]);
+      if (!state.primaryKey2.components.length) {
+        state.primaryKey2.components = [
+          { label: "Accession", colA: guessLeft("BARCODE"), colB: guessRight("BARCODE"), normVariant: "alnum-upper" },
+          { label: "Timepoint", colA: guessLeft("TIMEPOINT"), colB: guessRight("TIMEPOINT"), normVariant: "trim-upper" },
+        ];
+      }
+      if (!state.fallbackKey2.components.length) {
+        state.fallbackKey2.components = [
+          { label: "Subject", colA: guessLeft("SUBJECT"), colB: guessRight("SUBJECT"), normVariant: "trim-upper" },
+          { label: "Visit", colA: guessLeft("VISIT"), colB: guessRight("VISIT"), normVariant: "trim-upper" },
+        ];
+      }
+      renderKeyComponentRows("pk2Rows", state.primaryKey2.components, headersLeft, state.fileC.headers);
+      renderKeyComponentRows("fb2Rows", state.fallbackKey2.components, headersLeft, state.fileC.headers);
+      fillSelect($("notDoneCol"), state.fileC.headers, state.notDoneCol || "");
+      $("notDoneCol").onchange = () => { state.notDoneCol = $("notDoneCol").value; };
+      $("notDoneValue").onchange = () => { state.notDoneValue = $("notDoneValue").value; };
+    } else {
+      $("stage2Block").style.display = "none";
+    }
   }
 
   function updatePrimaryNote() {
     const colA = $("primaryA").value, colB = $("primaryB").value;
-    if (!colA || !colB) { $("primaryScoreNote").textContent = ""; return; }
+    const healthA = P21Recon.keyHealthCheck(state.fileA.rows, colA);
+    const healthB = P21Recon.keyHealthCheck(state.fileB.rows, colB);
+    const healthNote = $("primaryHealthNote");
+    if (colA && colB) {
+      const parts = [];
+      if (healthA.blankCount) parts.push(`${healthA.blankCount} blank in ${state.fileA.label}`);
+      if (healthB.blankCount) parts.push(`${healthB.blankCount} blank in ${state.fileB.label}`);
+      if (healthA.duplicateCount) parts.push(`${healthA.duplicateCount} duplicate value(s) in ${state.fileA.label}`);
+      if (healthB.duplicateCount) parts.push(`${healthB.duplicateCount} duplicate value(s) in ${state.fileB.label}`);
+      healthNote.textContent = parts.length ? `Key health: ${parts.join("; ")}` : "Key health: no blanks or duplicates found.";
+    } else {
+      healthNote.textContent = "";
+    }
+    if (!colA || !colB) { $("primaryScoreNote").textContent = ""; state.primaryKey = { colA: "", colB: "" }; updateClaimedWarnings(); return; }
     const overlap = P21Recon.computeOverlap(state.fileA.rows, colA, state.fileB.rows, colB);
     $("primaryScoreNote").textContent = overlap.score > 0
       ? `${Math.round(overlap.score * 100)}% value overlap (${overlap.variant})`
       : "No value overlap detected between these columns — reconsider this choice.";
     state.primaryKey = { colA, colB, normVariant: overlap.variant || "trim-upper" };
+    updateClaimedWarnings();
   }
 
   $("toStep3Btn").addEventListener("click", () => {
-    state.fallbackKey = {
-      subject: $("fbSubjA").value && $("fbSubjB").value ? { colA: $("fbSubjA").value, colB: $("fbSubjB").value } : null,
-      visit: $("fbVisitA").value && $("fbVisitB").value ? { colA: $("fbVisitA").value, colB: $("fbVisitB").value } : null,
-      sampleType: $("fbTypeA").value && $("fbTypeB").value ? { colA: $("fbTypeA").value, colB: $("fbTypeB").value } : null,
-    };
     populateStep3();
     goToStep(3);
   });
@@ -1206,7 +1609,9 @@
           <input type="number" min="0" data-field="toleranceDays" value="${r.toleranceDays || 0}" ${(r.type === "date" || r.type === "datetime" || r.type === "time") ? "" : "disabled"}>
           <span class="tol-unit">${r.type === "date" ? "days" : (r.type === "datetime" || r.type === "time") ? "min" : ""}</span>
         </div>
+        <span class="note claim-note"></span>
       </div>`).join("");
+    updateClaimedWarnings();
   }
 
   $("fieldRows").addEventListener("input", (e) => {
@@ -1217,7 +1622,7 @@
     if (!field) return;
     const val = e.target.type === "checkbox" ? e.target.checked : e.target.value;
     state.fieldRows[idx][field] = field === "toleranceDays" ? Number(val) : val;
-    if (field === "type") renderFieldRows();
+    if (field === "type") renderFieldRows(); else updateClaimedWarnings();
   });
   $("fieldRows").addEventListener("change", (e) => {
     const rowEl = e.target.closest(".field-row");
@@ -1227,12 +1632,20 @@
     if (!field) return;
     const val = e.target.type === "checkbox" ? e.target.checked : e.target.value;
     state.fieldRows[idx][field] = field === "toleranceDays" ? Number(val) : val;
-    if (field === "type") renderFieldRows();
+    if (field === "type") renderFieldRows(); else updateClaimedWarnings();
   });
 
   function populateStep3() {
     state.fieldRows = autoSuggestFields();
     renderFieldRows();
+    if (state.fileC) {
+      $("stage2FieldBlock").style.display = "block";
+      $("stage2FieldHeading").textContent = `Stage 2 — cross-check against ${state.fileC.label}`;
+      if (!state.fieldRows2.length) state.fieldRows2 = autoSuggestFields2();
+      renderFieldRows2();
+    } else {
+      $("stage2FieldBlock").style.display = "none";
+    }
   }
 
   $("addFieldBtn").addEventListener("click", () => {
@@ -1240,96 +1653,234 @@
     renderFieldRows();
   });
 
+  // ---- Stage 2 field mappings (Merge 1 result vs Source C), shown only when a
+  // third source is loaded. Reuses the same row UI as Stage 1 — see renderFieldRows2.
+  function autoSuggestFields2() {
+    if (!state.fileC) return [];
+    const headersLeft = stage1HeaderUnion();
+    const cats = ["SEX", "DOB", "AGE", "RACE", "SITE", "COLLECTDATE", "COLLECTTIME"];
+    const rows = [];
+    for (const cat of cats) {
+      const colA = headersLeft.find((h) => P21Recon.categoryForHeader(h).category === cat && P21Recon.categoryForHeader(h).score >= 0.6);
+      const colB = state.fileC.headers.find((h) => P21Recon.categoryForHeader(h).category === cat && P21Recon.categoryForHeader(h).score >= 0.6);
+      if (colA && colB) {
+        rows.push({
+          include: true,
+          label: cat === "COLLECTDATE" ? "Collection Date" : cat === "COLLECTTIME" ? "Collection Time" : cat.charAt(0) + cat.slice(1).toLowerCase(),
+          colA, colB,
+          type: (cat === "DOB" || cat === "COLLECTDATE") ? "date" : cat === "COLLECTTIME" ? "time" : "exact",
+          toleranceDays: cat === "COLLECTDATE" ? 3 : cat === "COLLECTTIME" ? 15 : 0,
+        });
+      }
+    }
+    return rows;
+  }
+  function renderFieldRows2() {
+    const headersLeft = stage1HeaderUnion(), headersRight = state.fileC ? state.fileC.headers : [];
+    $("fieldRows2").innerHTML = state.fieldRows2.map((r, i) => `
+      <div class="field-row" data-idx="${i}">
+        <input type="checkbox" data-field="include" ${r.include ? "checked" : ""}>
+        <input type="text" data-field="label" value="${esc(r.label)}">
+        <select data-field="colA">${headersLeft.map((h) => `<option value="${esc(h)}" ${h === r.colA ? "selected" : ""}>${esc(h)}</option>`).join("")}</select>
+        <select data-field="colB">${headersRight.map((h) => `<option value="${esc(h)}" ${h === r.colB ? "selected" : ""}>${esc(h)}</option>`).join("")}</select>
+        <select data-field="type">
+          <option value="exact" ${r.type === "exact" ? "selected" : ""}>exact</option>
+          <option value="date" ${r.type === "date" ? "selected" : ""}>date</option>
+          <option value="datetime" ${r.type === "datetime" ? "selected" : ""}>datetime</option>
+          <option value="time" ${r.type === "time" ? "selected" : ""}>time</option>
+          <option value="contains" ${r.type === "contains" ? "selected" : ""}>contains (prefix/suffix)</option>
+        </select>
+        <div class="tol-cell">
+          <input type="number" min="0" data-field="toleranceDays" value="${r.toleranceDays || 0}" ${(r.type === "date" || r.type === "datetime" || r.type === "time") ? "" : "disabled"}>
+          <span class="tol-unit">${r.type === "date" ? "days" : (r.type === "datetime" || r.type === "time") ? "min" : ""}</span>
+        </div>
+      </div>`).join("");
+  }
+  $("fieldRows2").addEventListener("input", (e) => {
+    const rowEl = e.target.closest(".field-row");
+    if (!rowEl) return;
+    const idx = Number(rowEl.dataset.idx), field = e.target.dataset.field;
+    if (!field) return;
+    const val = e.target.type === "checkbox" ? e.target.checked : e.target.value;
+    state.fieldRows2[idx][field] = field === "toleranceDays" ? Number(val) : val;
+    if (field === "type") renderFieldRows2();
+  });
+  $("fieldRows2").addEventListener("change", (e) => {
+    const rowEl = e.target.closest(".field-row");
+    if (!rowEl) return;
+    const idx = Number(rowEl.dataset.idx), field = e.target.dataset.field;
+    if (!field) return;
+    const val = e.target.type === "checkbox" ? e.target.checked : e.target.value;
+    state.fieldRows2[idx][field] = field === "toleranceDays" ? Number(val) : val;
+    if (field === "type") renderFieldRows2();
+  });
+  $("addFieldBtn2").addEventListener("click", () => {
+    const headersLeft = stage1HeaderUnion(), headersRight = state.fileC ? state.fileC.headers : [];
+    state.fieldRows2.push({ include: true, label: "New Field", colA: headersLeft[0], colB: headersRight[0], type: "exact", toleranceDays: 0 });
+    renderFieldRows2();
+  });
+
   $("backTo2").addEventListener("click", () => goToStep(2));
   $("runReconBtn").addEventListener("click", () => {
-    const mappings = state.fieldRows.filter((r) => r.include).map((r) => ({ label: r.label, colA: r.colA, colB: r.colB, type: r.type, toleranceDays: r.toleranceDays }));
-    const result = P21Recon.reconcile({
-      rowsA: state.fileA.rows, rowsB: state.fileB.rows,
-      primaryKey: state.primaryKey, fallbackKey: state.fallbackKey,
-      demographicMappings: mappings,
-    });
-    state.reconResult = result;
-    state.activeMappings = mappings;
+    runMergeChain();
+    recomputeFinalRecords();
     renderStep4();
     goToStep(4);
   });
 
+  // ---------- Merge chain: Stage 1 (A x B), then Stage 2 (Merge 1 result x C) if loaded ----------
+  function runMergeChain() {
+    const mappings1 = state.fieldRows.filter((r) => r.include).map((r) => ({ label: r.label, colA: r.colA, colB: r.colB, type: r.type, toleranceDays: r.toleranceDays }));
+    state.reconResult = P21Recon.reconcile({
+      rowsA: state.fileA.rows, rowsB: state.fileB.rows,
+      primaryKey: state.primaryKey, fallbackKey: state.fallbackKey,
+      demographicMappings: mappings1,
+    });
+    state.activeMappings = mappings1;
+
+    if (state.fileC) {
+      const mappings2 = state.fieldRows2.filter((r) => r.include).map((r) => ({ label: r.label, colA: r.colA, colB: r.colB, type: r.type, toleranceDays: r.toleranceDays }));
+      const flat = P21Recon.flattenStageResult(state.reconResult, "Merge 1");
+      state.stage2Result = P21Recon.reconcile({
+        rowsA: flat, rowsB: state.fileC.rows,
+        primaryKey: state.primaryKey2, fallbackKey: state.fallbackKey2,
+        demographicMappings: mappings2,
+      });
+      state.activeMappings2 = mappings2;
+    } else {
+      state.stage2Result = null;
+      state.activeMappings2 = [];
+    }
+  }
+
+  // Looks up Step 5's "expected sample not found" findings for whichever subject
+  // a given pair of rows belongs to. Subject-level, not record-level: every final
+  // record for that subject gets the same fold-in messages, since a sample that
+  // was never collected at all has no row of its own to attach the finding to.
+  function lookupExpectedFindings(rowA, rowB) {
+    if (!state.expectedResult || !state.expectedSubjectCol) return [];
+    const row = state.expectedSourceIsA ? rowA : rowB;
+    if (!row) return [];
+    const subjVal = String(row[state.expectedSubjectCol] || "").trim();
+    if (!subjVal) return [];
+    return state.expectedResult.findings
+      .filter((f) => f.issue === "Expected sample not found" && String(f.subject).trim() === subjVal)
+      .map((f) => `Expected sample not found: ${f.visit}${f.timepoint ? "/" + f.timepoint : ""} ${f.sampleType}`);
+  }
+
+  // Rebuilds the unified per-sample record list from the cached Stage 1/Stage 2
+  // results — cheap, so it can be re-run after Step 5 without re-merging.
+  function recomputeFinalRecords() {
+    const stage1 = state.reconResult;
+    const stage2 = state.stage2Result;
+    const labelA = state.fileA.label, labelB = state.fileB.label, labelC = state.fileC ? state.fileC.label : null;
+    const records = [];
+
+    function finalizeRecord(rowA, rowB, rowC, flags, fieldResults, dupeKey, forceNotApplicable) {
+      const present = [{ label: labelA, present: !!rowA }, { label: labelB, present: !!rowB }];
+      if (labelC) present.push({ label: labelC, present: !!rowC });
+      const dupe1 = dupeKey ? stage1.duplicates.some((d) => d.key === dupeKey) : false;
+      const dupe2 = (stage2 && dupeKey) ? stage2.duplicates.some((d) => d.key === dupeKey) : false;
+      const expected = lookupExpectedFindings(rowA, rowB);
+      const { status, queryText, mergeFlagText } = P21Recon.computeStatusAndQuery({
+        present, fieldResults, expectedFindings: expected,
+        duplicate: dupe1 || dupe2, mergeFlags: flags, notApplicable: !!forceNotApplicable,
+      });
+      records.push({ rowA, rowB, rowC, fieldResults, status, queryText, mergeFlagText });
+    }
+
+    if (!stage2) {
+      stage1.matchedHigh.concat(stage1.matchedLow).forEach((m) => {
+        finalizeRecord(m.rowA, m.rowB, null, [{ stage: "Merge 1", method: m.confidence === "high" ? "primary key" : "fallback key", keyLabel: m.keyLabel }], m.fieldResults, m.key);
+      });
+      stage1.missingInB.forEach((e) => finalizeRecord(e.row, null, null, [{ stage: "Merge 1", method: "unmatched", keyLabel: null }], [], null));
+      stage1.missingInA.forEach((e) => finalizeRecord(null, e.row, null, [{ stage: "Merge 1", method: "unmatched", keyLabel: null }], [], null));
+    } else {
+      stage2.matchedHigh.concat(stage2.matchedLow).forEach((m) => {
+        const flags = [...(m.rowA.__stage_flags || []), { stage: "Merge 2", method: m.confidence === "high" ? "primary key" : "fallback key", keyLabel: m.keyLabel }];
+        const fieldResults = [...(m.rowA.__stage_fieldResults || []), ...m.fieldResults];
+        finalizeRecord(m.rowA.__stage_rowA, m.rowA.__stage_rowB, m.rowB, flags, fieldResults, m.key);
+      });
+      stage2.missingInB.forEach((e) => { // Merge 1 result with no Source C match
+        const flags = [...(e.row.__stage_flags || []), { stage: "Merge 2", method: "unmatched", keyLabel: null }];
+        finalizeRecord(e.row.__stage_rowA, e.row.__stage_rowB, null, flags, e.row.__stage_fieldResults || [], null);
+      });
+      stage2.missingInA.forEach((e) => { // Source C record with no Merge 1 counterpart at all
+        const notApplicable = !!(state.notDoneCol && String(e.row[state.notDoneCol] || "").trim().toUpperCase() === String(state.notDoneValue || "Y").trim().toUpperCase());
+        finalizeRecord(null, null, e.row, [{ stage: "Merge 2", method: "unmatched", keyLabel: null }], [], null, notApplicable);
+      });
+    }
+    state.finalRecords = records;
+  }
+
   // ---------- Step 4: results ----------
   function renderStep4() {
-    const r = state.reconResult;
+    const records = state.finalRecords || [];
+    const labelA = state.fileA.label, labelB = state.fileB.label, labelC = state.fileC ? state.fileC.label : null;
+
+    $("analystName").value = state.analystName || "";
+    const fileNames = [labelA, labelB, labelC].filter(Boolean).join(" · ");
+    $("reportHeaderNote").textContent = `Sources: ${fileNames} — generated ${new Date().toLocaleString()}`;
+
+    const statusCounts = { Yes: 0, No: 0, "Not applicable": 0 };
+    records.forEach((r) => { statusCounts[r.status] = (statusCounts[r.status] || 0) + 1; });
+    const fieldMismatchCount = records.reduce((sum, r) => sum + r.fieldResults.filter((f) => f.status === "mismatch").length, 0);
+    const dupeCount = state.reconResult.duplicates.length + (state.stage2Result ? state.stage2Result.duplicates.length : 0);
     const cells = [
-      ["Matched (high confidence)", r.summary.matchedHigh],
-      ["Matched (fallback key)", r.summary.matchedLow],
-      ["Missing in " + state.fileB.label, r.summary.missingInB],
-      ["Missing in " + state.fileA.label, r.summary.missingInA],
-      ["Duplicate keys", r.summary.duplicateKeys],
-      ["Field mismatches", r.summary.fieldMismatches],
+      ["Total samples", records.length],
+      ["Status: Yes", statusCounts.Yes],
+      ["Status: No", statusCounts.No],
+      ["Status: Not applicable", statusCounts["Not applicable"]],
+      ["Duplicate keys", dupeCount],
+      ["Field mismatches", fieldMismatchCount],
     ];
     $("summaryGrid").innerHTML = cells.map(([lbl, num]) => `<div class="summary-cell"><div class="num">${num}</div><div class="lbl">${esc(lbl)}</div></div>`).join("");
 
-    const mappings = state.activeMappings || [];
-    const matchRows = r.matchedHigh.concat(r.matchedLow);
-    $("panel-matched").innerHTML = `<table><tr><th>Confidence</th><th>Key</th>${mappings.map((m) => `<th>${esc(m.label)}</th>`).join("")}<th>Note</th></tr>` +
-      matchRows.map((m) => `<tr>
-        <td><span class="badge ${m.confidence === "high" ? "high" : "low"}">${m.confidence}</span></td>
-        <td>${esc(m.key)}</td>
-        ${mappings.map((map, i) => {
-          const f = m.fieldResults[i];
-          const cls = f.status === "mismatch" ? "mismatch-cell" : "";
-          const valA = m.rowA[map.colA], valB = m.rowB[map.colB];
-          const ambiguousNote = f.ambiguous ? ` <span class="note" title="Day/month order was ambiguous in at least one value and had to be assumed (month-first) — verify manually.">(day/month assumed ⚠)</span>` : "";
-          const containsNote = f.note ? ` <span class="note" title="${esc(f.note)}">(${f.status === "match" ? "not identical" : "too short"} ⚠)</span>` : "";
-          return `<td class="${cls}">${esc(valA)} / ${esc(valB)}${f.status === "mismatch" ? " ⚠" : ""}${ambiguousNote}${containsNote}</td>`;
-        }).join("")}
-        <td class="small">${esc(m.note || "")}</td>
-      </tr>`).join("") + `</table>`;
-
-    function renderMissing(list, keyCol, side) {
-      const headers = side === "A" ? state.fileA.headers : state.fileB.headers;
-      return `<table><tr>${headers.map((h) => `<th>${esc(h)}</th>`).join("")}<th>Reason</th></tr>` +
-        list.map((item) => {
-          const row = item.row;
-          const keyVal = row[keyCol];
-          const reason = (!keyVal || String(keyVal).trim() === "") ? "Primary key blank — cannot auto-match" : "No corresponding record found in other source";
-          return `<tr>${headers.map((h) => `<td>${esc(row[h])}</td>`).join("")}<td class="small">${reason}</td></tr>`;
-        }).join("") + `</table>`;
-    }
-    $("panel-missingB").innerHTML = renderMissing(r.missingInB, state.primaryKey.colA, "A");
-    $("panel-missingA").innerHTML = renderMissing(r.missingInA, state.primaryKey.colB, "B");
-
-    $("panel-dupes").innerHTML = `<table><tr><th>Side</th><th>Key value</th><th>Occurrences</th></tr>` +
-      r.duplicates.map((d) => `<tr><td>${d.side === "A" ? esc(state.fileA.label) : esc(state.fileB.label)}</td><td>${esc(d.key)}</td><td>${d.count}</td></tr>`).join("") + `</table>`;
+    const headersA = state.fileA.headers, headersB = state.fileB.headers, headersC = state.fileC ? state.fileC.headers : [];
+    const statusBadge = (s) => s === "Yes" ? "high" : s === "Not applicable" ? "info" : "err";
+    const thead = `<tr>
+      ${headersA.map((h) => `<th>${esc(labelA)}: ${esc(h)}</th>`).join("")}
+      ${headersB.map((h) => `<th>${esc(labelB)}: ${esc(h)}</th>`).join("")}
+      ${headersC.map((h) => `<th>${esc(labelC)}: ${esc(h)}</th>`).join("")}
+      <th>Status</th><th>Query text</th><th>Merge flag</th>
+    </tr>`;
+    const rowsHtml = records.map((r) => `<tr>
+      ${headersA.map((h) => `<td${!r.rowA ? ' class="mismatch-cell"' : ""}>${r.rowA ? esc(r.rowA[h]) : ""}</td>`).join("")}
+      ${headersB.map((h) => `<td${!r.rowB ? ' class="mismatch-cell"' : ""}>${r.rowB ? esc(r.rowB[h]) : ""}</td>`).join("")}
+      ${headersC.map((h) => `<td${!r.rowC ? ' class="mismatch-cell"' : ""}>${r.rowC ? esc(r.rowC[h]) : ""}</td>`).join("")}
+      <td><span class="badge ${statusBadge(r.status)}">${esc(r.status)}</span></td>
+      <td class="small">${esc(r.queryText || "")}</td>
+      <td class="small">${esc(r.mergeFlagText || "")}</td>
+    </tr>`).join("");
+    $("unifiedResultsTable").innerHTML = `<table>${thead}${rowsHtml || `<tr><td colspan="${headersA.length + headersB.length + headersC.length + 3}">No records.</td></tr>`}</table>`;
   }
 
-  document.getElementById("resultTabs").addEventListener("click", (e) => {
-    const tab = e.target.closest(".tab");
-    if (!tab) return;
-    document.querySelectorAll("#resultTabs .tab").forEach((t) => t.classList.remove("active"));
-    document.querySelectorAll(".tabpanel").forEach((p) => p.classList.remove("active"));
-    tab.classList.add("active");
-    $("panel-" + tab.dataset.tab).classList.add("active");
-  });
+  $("analystName").addEventListener("input", (e) => { state.analystName = e.target.value; });
 
   $("exportReconBtn").addEventListener("click", () => {
-    const r = state.reconResult;
-    const mappings = state.activeMappings || [];
+    const records = state.finalRecords || [];
+    const headersA = state.fileA.headers, headersB = state.fileB.headers, headersC = state.fileC ? state.fileC.headers : [];
+    const labelA = state.fileA.label, labelB = state.fileB.label, labelC = state.fileC ? state.fileC.label : null;
     const lines = [];
-    lines.push("SUMMARY"); lines.push("Metric,Count");
-    Object.entries(r.summary).forEach(([k, v]) => lines.push(`${k},${v}`));
-    lines.push(""); lines.push("MATCHED");
-    lines.push(["confidence", "key", ...mappings.map((m) => m.label)].map(csvEscape).join(","));
-    r.matchedHigh.concat(r.matchedLow).forEach((m) => {
-      lines.push([m.confidence, m.key, ...mappings.map((map, i) => `${m.rowA[map.colA]} / ${m.rowB[map.colB]} (${m.fieldResults[i].status})`)].map(csvEscape).join(","));
+    lines.push("P21 RECONCILIATION REPORT");
+    lines.push(`Sources,${[labelA, labelB, labelC].filter(Boolean).map(csvEscape).join(" | ")}`);
+    lines.push(`Generated,${csvEscape(new Date().toLocaleString())}`);
+    lines.push(`Analyst / run by,${csvEscape(state.analystName || "")}`);
+    lines.push("");
+    lines.push([
+      ...headersA.map((h) => `${labelA}: ${h}`),
+      ...headersB.map((h) => `${labelB}: ${h}`),
+      ...headersC.map((h) => `${labelC}: ${h}`),
+      "Status", "Query text", "Merge flag",
+    ].map(csvEscape).join(","));
+    records.forEach((r) => {
+      lines.push([
+        ...headersA.map((h) => r.rowA ? r.rowA[h] : ""),
+        ...headersB.map((h) => r.rowB ? r.rowB[h] : ""),
+        ...headersC.map((h) => r.rowC ? r.rowC[h] : ""),
+        r.status, r.queryText || "", r.mergeFlagText || "",
+      ].map(csvEscape).join(","));
     });
-    lines.push(""); lines.push(`MISSING IN ${state.fileB.label}`);
-    lines.push(state.fileA.headers.map(csvEscape).join(","));
-    r.missingInB.forEach((item) => lines.push(state.fileA.headers.map((h) => csvEscape(item.row[h])).join(",")));
-    lines.push(""); lines.push(`MISSING IN ${state.fileA.label}`);
-    lines.push(state.fileB.headers.map(csvEscape).join(","));
-    r.missingInA.forEach((item) => lines.push(state.fileB.headers.map((h) => csvEscape(item.row[h])).join(",")));
-    lines.push(""); lines.push("DUPLICATE KEYS");
-    lines.push("side,key,count");
-    r.duplicates.forEach((d) => lines.push([d.side, d.key, d.count].map(csvEscape).join(",")));
 
     downloadCsv("p21_reconciliation_findings.csv", lines);
   });
@@ -1472,6 +2023,11 @@
     result.findings.forEach((f) => bySeverity[f.severity] = (bySeverity[f.severity] || 0) + 1);
 
     state.expectedResult = result;
+    state.expectedSubjectCol = cols.subjectCol;
+    state.expectedSourceIsA = $("expSource").value === "A";
+    // Fold these findings into Step 4's unified table (status/query per sample),
+    // if a reconciliation has already been run.
+    if (state.reconResult) { recomputeFinalRecords(); renderStep4(); }
 
     const dash = (v) => v ? esc(v) : "—";
     $("expectedResults").innerHTML = `

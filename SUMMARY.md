@@ -1,38 +1,43 @@
-# P21 Reconciliation POC — What it is, in plain terms
+# P21 Reconciliation: POC → MVP — what changed and why
 
-## The problem
+## Where this picks up
 
-Data managers reconciling a sample manifest against lab data (or EDC data) today either build a bespoke SAS/Excel comparison for each study, or lean on a vendor tool. One vendor tool in active use — IQVIA LabMatrix — has a specific, recurring problem: it tends to match records using subject ID and visit name, and those are exactly the fields most likely to be inconsistent across a site, an EDC system, and a lab (different formats, different abbreviations, no shared crosswalk). When the match key is unreliable, everything downstream — missing-sample detection, demographic checks — is unreliable too.
+The original proof of concept reconciled two files (a sample manifest and a lab/vendor export) entirely inside a browser tab, with no server and no stored data. A PK reconciliation group then ran a formal assessment of that POC against their real, SAS-based reconciliation process — the same assessment a data manager would have written for any vendor tool. It's a genuinely thorough piece of work: a step-by-step comparison of what the real 10-step process does against what the POC covered, tab by tab.
 
-The other missing piece is checking whether samples that were *supposed* to be collected actually exist anywhere. Not "do these two files agree with each other" but "did we get what the protocol said we'd get."
+This update is the direct response to that assessment. Nothing about the core idea changed — match on the barcode/accession number first, not subject ID; check expected samples independently of that; handle messy cohort/vendor terminology without guessing — the assessment confirmed that idea holds up. What changed is everything the assessment flagged as missing or wrong.
 
-## What this POC demonstrates
+## What changed
 
-A small web tool — one file, opens directly in a browser, nothing to install — that:
+**A third data source, merged the same way the real process does it.** The real process doesn't join three files at once — it merges the manifest against the lab data first, then merges that result against EDC data using a second key (accession number + timepoint). The tool now works the same way: Source C (e.g. EDC) is an optional third upload, and when it's loaded, a second merge stage runs automatically against the result of the first one. Nothing about the original two-source flow changes if you don't use a third source.
 
-1. Takes two uploaded files (a manifest and a lab export, say) and looks at the actual values in every column to work out which two columns are really the same identifier — rather than guessing from column names alone. It's built to prefer the accession/barcode number over the subject ID as the matching key, because the barcode is the one thing that's supposed to stay identical everywhere, while subject IDs are the thing most likely to differ.
-2. Lets you confirm or override that suggestion, and pick which demographic fields (sex, DOB, etc.) should be cross-checked between the two files.
-3. Runs the comparison and shows you: what matched cleanly, what's missing from one side or the other, any accession numbers that got accidentally reused, and any demographic disagreements.
-4. Separately checks — against a plan of "what should exist" (which visit, which sample type, for which cohort) — whether each subject actually has everything their cohort's schedule expected, independent of whether the identity-matching problem above is solved at all. The plan can be typed in by hand or uploaded from its own file.
+**Keys are no longer limited to fixed roles.** The fallback key used to be hardcoded as exactly "Subject + Visit + Sample type." The assessment pointed out — correctly — that real studies sometimes need Subject + Visit + Timepoint instead, or Subject + Collection date + Collection time, or something else entirely. Both the fallback key and (where a single column genuinely isn't unique on its own, like EDC's accession-number-plus-timepoint) the primary key are now a free-form, editable list: add as many "Key 1, Key 2, ..." components as the study actually needs.
 
-Real studies rarely have one flat schedule, so the plan handles the messier reality: different cohorts or arms can require different samples (an extension cohort that only draws half of what the main cohort draws, say), and a single visit can draw more than one specimen distinguished only by a timepoint (pre-dose vs. two hours post-dose). The tool only asks you to spell out where things actually differ — a sample requirement that applies to every cohort is written once, not once per cohort.
+**A warning when the same column gets used twice.** If a column already picked for one role (a key, a field cross-check) gets picked again somewhere else, the tool now flags it with a note rather than silently allowing it with no signal at all.
 
-That still leaves the question of naming. A cosmetic difference — "PRE-DOSE" in one file, "Pre Dose" in another — is recognized automatically. A genuine difference in vocabulary — one vendor calling the same draw "0H" instead of any spelling of "pre-dose" — is not silently guessed at; it shows up as a flagged discrepancy until someone tells the tool, once, that the two mean the same thing. That one-line correction is then reusable, the same way the plan itself is reusable.
+**One report per sample, not four separate lists.** The original results screen split everything into separate tabs — matched, missing from one side, missing from the other, duplicates — which meant there was no single place to look at one sample and see everything about it. There's now one table, one row per sample, every source's columns side by side, with three new columns: a **Reconciliation status** (Yes / No / Not applicable), a **Query text** that spells out in plain language every issue found for that sample, and a **Merge flag** showing which key resolved it and at which stage. Running the expected-sample check (Step 5) now folds its findings into this same table instead of leaving them in a separate report.
 
-Click "Load Demo Data" on the first screen and it runs through a realistic example immediately, including a few deliberately broken cases (a sample that was never collected, a lost accession number, a mislabeled reused barcode, two demographic typos, a draw time logged two hours late by the lab, and a reduced-schedule cohort) so you can see exactly what each type of finding looks like.
+**A real "not collected on purpose" signal.** Previously, a missing sample was just missing — there was no way to tell "this was never supposed to happen" from "this should be here and isn't." If EDC marks a sample as deliberately not done, and it's genuinely absent from the other sources too, that sample now reads as **Not applicable** instead of a flagged **No**. This only happens when that signal is explicitly turned on and confirmed — the tool never guesses this on its own.
 
-## Why it doesn't need to "store" anything
+**A report header.** Every export now states which files were used, when it was generated, and a free-text field for who ran it.
 
-Everything happens inside the browser tab. Nothing gets uploaded to a server, saved to a database, or sent anywhere. Close the tab and it's as if it never happened. That's not a limitation to work around later — it's the point: this is designed to answer the reconciliation question without ever becoming a place where clinical data lives, which is exactly the gap between what P21 can do today and what a repository-style tool like LabMatrix does.
+**A genuine bug fix.** Selecting "None" for the primary key used to leave the previous key silently in effect — the screen said "None" but the tool kept using whatever was selected before. That's fixed, and a test now specifically checks it.
 
-The only thing worth keeping between sessions is the *setup* — which columns to match on, what the expected sample plan looks like for a given protocol, which vendor terms mean the same thing — because that's all just configuration, not subject data.
+## What this means in practice
 
-## A note on dates, times, and timestamps
+Click "Load Demo Data" and the demo now includes three files (manifest, lab, and a synthetic EDC extract) instead of two, with two new deliberately broken cases added to prove the new mechanics work: one sample that's genuinely never collected and is confirmed "not done" in EDC (showing up as Not applicable, not a false alarm), and one sample where EDC's own accession number has a typo — caught by the primary key failing and the fallback key correctly rescuing it, the same safety net that already existed for the manifest-vs-lab merge.
 
-Dates get their own small piece of care: they're compared as actual calendar dates, not as text, so "2026-02-11" and "11-Feb-2026" are correctly recognized as the same day. This mattered in practice — an earlier version of the date comparison had a subtle bug where the *same* date written two different ways could come back looking like it differed by an hour, purely because of how the browser's own date parser handles timezones differently depending on format. That's fixed. What's still an open question is genuinely ambiguous dates like "03/04/2026" — nothing can know for certain whether that's the 3rd of April or the 4th of March without being told, so the tool flags that case for a human to check rather than quietly picking one.
+## What's still not covered
 
-Two more comparison types handle time, for fields where the date-only check isn't precise enough — a PK draw time, say, where a 6-minute difference might genuinely matter. A "datetime" field compares date and time together with a tolerance in minutes rather than days, and still catches the ambiguous-date case above even when a time is attached. A "time" field compares just the time of day on its own (accepting either "14:30" or "2:30 PM" style and treating them as the same), for a draw-time column that's kept separate from the collection date.
+This round focused on the things the assessment flagged as structural gaps in how the tool matches and reports, not everything in it. Still missing, and worth being upfront about:
 
-## What it isn't (yet)
+- **No saved configuration.** Every batch still means re-entering the keys, field mappings, and plan from scratch. This is next — and safe to build, since a configuration is just settings, not subject data.
+- **No history** of past reconciliations or which files were used when.
+- **Harmonization is still limited to the expected-sample check.** A genuine vocabulary difference (one system calling a visit something different from another) only gets resolved there today, not everywhere a comparison happens.
+- **No awareness of whether a sample is simply not due yet.** The expected-sample check can't yet tell "hasn't happened yet" apart from "should have happened and didn't."
+- **No handling of backup samples standing in for a missing primary sample** — a real part of how PK sample management plans work, not modeled yet.
 
-This is a proof of concept for a design discussion, not a finished product. It handles one manifest-vs-data comparison at a time, it's tuned against the demo dataset's naming conventions (real-world files will need the matching rules broadened), and it doesn't know about things like subject dropout when checking for expected samples — a real subject who left the study early will currently get flagged as "missing" samples they were never going to give. The vendor-terminology aliases mentioned above are also entirely manual — the tool won't guess on its own that two spellings mean the same specimen draw, because guessing wrong there is worse than not guessing at all. All of that is fixable; none of it was worth solving before checking whether the core idea — match on accession ID first, check expected samples independently of that, and handle cohort/timepoint complexity without forcing every study into one flat schedule — actually holds up. Running `node test.js` (for anyone comfortable with that) walks through the demo data step by step and confirms it does.
+None of these are signs the underlying approach doesn't work — they're the next things in line, roughly in the order above.
+
+## Why it still doesn't need to "store" anything
+
+That part hasn't changed. Everything still happens inside the browser tab — three files instead of two now, but still nothing uploaded to a server, saved to a database, or sent anywhere. Close the tab and it's gone. Configuration (keys, plan, aliases) is the one category of thing worth eventually saving between sessions, and even that hasn't been built yet — it's a deliberate choice to wait until the shape of the rest of the tool has settled, not an oversight.

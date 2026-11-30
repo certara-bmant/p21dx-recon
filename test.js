@@ -29,9 +29,11 @@ console.log("\n[PASS] Accession-ID columns correctly identified as the primary k
 // ---- 2. Reconciliation ----
 const primaryKey = { colA: "AccessionNo", colB: "AccessionNumber", normVariant: suggestion.primary.normVariant };
 const fallbackKey = {
-  subject: { colA: "SiteSubjNo", colB: "LabPatientID" },
-  visit: { colA: "VisitLabel", colB: "VisitName" },
-  sampleType: { colA: "SpecimenType", colB: "Analyte" },
+  components: [
+    { label: "Subject", colA: "SiteSubjNo", colB: "LabPatientID" },
+    { label: "Visit", colA: "VisitLabel", colB: "VisitName" },
+    { label: "Sample type", colA: "SpecimenType", colB: "Analyte" },
+  ],
 };
 const demographicMappings = [
   { label: "Sex", colA: "SubjectSex", colB: "Sex", type: "exact" },
@@ -224,5 +226,118 @@ const vocabCheckWithAlias = P21Recon.expectedSampleCheck(vocabRows, expCols, sam
 const vocabFindingWithAlias = vocabCheckWithAlias.findings.filter((f) => f.subject === "07-001");
 assert.strictEqual(vocabFindingWithAlias.length, 0, "an explicit value alias should resolve the genuine vocabulary difference");
 console.log("[PASS] Genuine cross-vendor vocabulary differences are flagged, not guessed — and resolve once an explicit alias is supplied.");
+
+// ==================== MVP additions (3rd source, generalized keys, status/query) ====================
+
+// ---- 4. A blank ("None"/"None") primary key must not crash, and must not collapse
+// every row into one bucket — it should simply skip the primary tier and let the
+// fallback key do all the work. This was a real bug in the POC UI: selecting "None"
+// left the previous primary key silently in effect rather than actually disabling it.
+const noPrimaryResult = P21Recon.reconcile({
+  rowsA: manifestRows, rowsB: labRows,
+  primaryKey: { colA: "", colB: "" },
+  fallbackKey: { components: [{ label: "Subject", colA: "SiteSubjNo", colB: "LabPatientID" }] },
+  demographicMappings: [],
+});
+assert.strictEqual(noPrimaryResult.summary.matchedHigh, 0, "a blank primary key must match nothing on the primary tier");
+assert.ok(noPrimaryResult.summary.matchedLow + noPrimaryResult.summary.missingInA + noPrimaryResult.summary.missingInB > 0, "a blank primary key must still fall through to the fallback tier / unmatched lists, not crash or vanish");
+console.log("[PASS] A blank ('None') primary key no longer crashes and no longer silently keeps a stale key — it cleanly falls through to the fallback key.");
+
+// ---- 5. keyHealthCheck: blank/duplicate pre-check, before a key is even committed to ----
+const health = P21Recon.keyHealthCheck(manifestRows, "AccessionNo");
+assert.strictEqual(health.blankCount, 1, `expected exactly 1 blank AccessionNo (subject 7's gap), got: ${JSON.stringify(health)}`);
+assert.ok(health.duplicateCount >= 1, `expected at least 1 duplicate AccessionNo (subject 12's reused barcode), got: ${JSON.stringify(health)}`);
+const healthClean = P21Recon.keyHealthCheck(manifestRows, "SubjectDOB");
+assert.strictEqual(P21Recon.keyHealthCheck(manifestRows, "").blankCount, 0, "keyHealthCheck on no column should report zero rather than throw");
+console.log("[PASS] keyHealthCheck correctly pre-flags blank and duplicate key values before the user commits to a key.");
+
+// ---- 6. composite (multi-column) keys — needed for a key like EDC's "accession
+// number + timepoint", which has no single column that's unique on its own ----
+const compositeResult = P21Recon.reconcile({
+  rowsA: [{ Acc: "A1", Tpt: "PRE" }, { Acc: "A2", Tpt: "POST" }],
+  rowsB: [{ Acc2: "A1", Tpt2: "PRE" }, { Acc2: "A2", Tpt2: "PRE" }], // 2nd row's timepoint deliberately wrong
+  primaryKey: { components: [{ label: "Accession", colA: "Acc", colB: "Acc2" }, { label: "Timepoint", colA: "Tpt", colB: "Tpt2" }] },
+  fallbackKey: { components: [] },
+  demographicMappings: [],
+});
+assert.strictEqual(compositeResult.summary.matchedHigh, 1, "composite primary key should match only the row where both components agree");
+assert.strictEqual(compositeResult.matchedHigh[0].keyLabel, "Accession + Timepoint", "composite key's keyLabel should name both components");
+console.log("[PASS] Composite (multi-column) primary keys work, with a correctly labeled Merge flag.");
+
+// ---- 7. Three-source chained merge (Sample Manifest x Lab/Vendor Data, then x EDC) ----
+// This is the core of the MVP upgrade: Merge 1 runs exactly as before, then Merge 2
+// re-runs the same engine against a flattened view of Merge 1's output.
+const demoAll = buildDemoData();
+const stage1 = P21Recon.reconcile({
+  rowsA: demoAll.manifestRows, rowsB: demoAll.labRows,
+  primaryKey: { colA: "AccessionNo", colB: "AccessionNumber", normVariant: "alnum-upper" },
+  fallbackKey: { components: [
+    { label: "Subject", colA: "SiteSubjNo", colB: "LabPatientID" },
+    { label: "Visit", colA: "VisitLabel", colB: "VisitName" },
+  ]},
+  demographicMappings: [],
+});
+const flattened = P21Recon.flattenStageResult(stage1, "Merge 1");
+assert.strictEqual(flattened.length, stage1.summary.matchedHigh + stage1.summary.matchedLow + stage1.summary.missingInB + stage1.summary.missingInA, "flattened row count must equal every Stage 1 record (matched + unmatched on both sides)");
+
+const stage2 = P21Recon.reconcile({
+  rowsA: flattened, rowsB: demoAll.edcRows,
+  primaryKey: { components: [
+    { label: "Accession", colA: "AccessionNo", colB: "PKAccessionNo", normVariant: "alnum-upper" },
+    { label: "Timepoint", colA: "Timepoint", colB: "Timepoint" },
+  ]},
+  fallbackKey: { components: [
+    { label: "Subject", colA: "SiteSubjNo", colB: "EDCSubjNo" },
+    { label: "Visit", colA: "VisitLabel", colB: "EDCVisit" },
+  ]},
+  demographicMappings: [],
+});
+
+// Subject 4's deliberately wrong EDC accession number must miss the Stage 2 primary
+// key and get rescued by the Stage 2 fallback key instead — proving the same
+// tiered primary-then-fallback design that already works for Stage 1 also works
+// for the EDC merge.
+const subj4Rescue = stage2.matchedLow.find((m) => m.rowA.SiteSubjNo === "07-004");
+assert.ok(subj4Rescue, "subject 4's mismatched EDC accession number should be rescued by Stage 2's fallback key");
+assert.strictEqual(subj4Rescue.keyLabel, "Subject + Visit");
+
+// Subject 3's confirmed-not-done EDC record (WEEK 8 / PK Trough, genuinely never
+// collected by any source) has no Stage 1 counterpart at all, so it surfaces as a
+// Stage 2 "missingInA" (EDC-only) record — exactly the case the "not done" flag
+// exists to catch.
+const subj3NotDoneRecord = stage2.missingInA.find((e) => e.row.EDCSubjNo === "07-003" && e.row.SampleNotDone === "Y");
+assert.ok(subj3NotDoneRecord, "subject 3's EDC 'not done' record must appear as an EDC-only (missingInA) Stage 2 record");
+console.log("[PASS] Three-source chained merge: Stage 2 re-runs the same engine against Stage 1's flattened output, with its own primary/fallback tiering.");
+
+// ---- 8. computeStatusAndQuery: Yes / No / Not applicable, query text, merge flag ----
+const cleanStatus = P21Recon.computeStatusAndQuery({
+  present: [{ label: "Manifest", present: true }, { label: "Lab", present: true }],
+  fieldResults: [{ label: "Sex", status: "match" }],
+  mergeFlags: [{ stage: "Merge 1", method: "primary key", keyLabel: "AccessionNo / AccessionNumber" }],
+});
+assert.strictEqual(cleanStatus.status, "Yes", "a fully present, fully matching record must be status Yes");
+assert.strictEqual(cleanStatus.queryText, "", "a clean record must have empty query text");
+
+const missingStatus = P21Recon.computeStatusAndQuery({
+  present: [{ label: "Manifest", present: true }, { label: "Lab", present: false }],
+  fieldResults: [],
+  mergeFlags: [],
+});
+assert.strictEqual(missingStatus.status, "No");
+assert.strictEqual(missingStatus.queryText, "Missing in Lab");
+
+// "Not applicable" is only ever reached when the caller explicitly confirms it (e.g.
+// EDC's "not done" flag) — never guessed from absence alone.
+const unconfirmedAbsence = P21Recon.computeStatusAndQuery({
+  present: [{ label: "Manifest", present: false }, { label: "Lab", present: false }],
+  fieldResults: [], mergeFlags: [], notApplicable: false,
+});
+assert.strictEqual(unconfirmedAbsence.status, "No", "absence alone must stay 'No', not be silently upgraded to 'Not applicable'");
+const confirmedNotDone = P21Recon.computeStatusAndQuery({
+  present: [{ label: "Manifest", present: false }, { label: "Lab", present: false }],
+  fieldResults: [], mergeFlags: [], notApplicable: true,
+});
+assert.strictEqual(confirmedNotDone.status, "Not applicable");
+console.log("[PASS] computeStatusAndQuery: Yes/No reflect presence + field mismatches; 'Not applicable' requires an explicit confirmed signal, never a guess.");
 
 console.log("\nALL TESTS PASSED");

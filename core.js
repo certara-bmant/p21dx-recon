@@ -163,18 +163,41 @@
 
     const primary = pairs[0] || null;
 
-    // fallback: best pair within SUBJECT, VISIT, SAMPLETYPE categories (excluding the primary's columns)
+    // Fallback key: suggested as a generic, editable list of components rather
+    // than fixed roles, since the right combination genuinely varies — Subject +
+    // Visit + Sample type is common, but Subject + Visit + Timepoint or Subject +
+    // Collection date + Collection time are equally valid depending on the study
+    // and the source pair being merged. SUBJECT/VISIT/SAMPLETYPE are just a
+    // sensible default starting point (the three categories most likely to make a
+    // composite key), not a hardcoded requirement — the UI lets the user add,
+    // remove, or relabel components freely from here.
     function bestOfCategory(cat) {
       const candidates = pairs.filter((p) => p.category === cat && p !== primary);
       return candidates[0] || null;
     }
-    const fallback = {
-      subject: bestOfCategory("SUBJECT"),
-      visit: bestOfCategory("VISIT"),
-      sampleType: bestOfCategory("SAMPLETYPE"),
-    };
+    const fallbackComponents = [];
+    [["SUBJECT", "Subject"], ["VISIT", "Visit"], ["SAMPLETYPE", "Sample type"]].forEach(([cat, label]) => {
+      const p = bestOfCategory(cat);
+      if (p) fallbackComponents.push({ label, colA: p.colA, colB: p.colB, normVariant: "trim-upper" });
+    });
+    const fallback = { components: fallbackComponents };
 
     return { profA, profB, rankedPairs: pairs.slice(0, 10), primary, fallback };
+  }
+
+  // ---------- key health (blank/duplicate pre-check, before committing to a key) ----------
+  function keyHealthCheck(rows, col) {
+    if (!col) return { blankCount: 0, duplicateCount: 0, duplicateValues: [], totalRows: rows.length };
+    const counts = new Map();
+    let blankCount = 0;
+    rows.forEach((r) => {
+      const v = r[col] === undefined || r[col] === null ? "" : String(r[col]).trim();
+      if (!v) { blankCount++; return; }
+      const k = v.toUpperCase();
+      counts.set(k, (counts.get(k) || 0) + 1);
+    });
+    const duplicateValues = [...counts.entries()].filter(([, n]) => n > 1).map(([v]) => v);
+    return { blankCount, duplicateCount: duplicateValues.length, duplicateValues, totalRows: rows.length };
   }
 
   // ---------- reconciliation ----------
@@ -358,16 +381,64 @@
     return { status: a.toUpperCase() === b.toUpperCase() ? "match" : "mismatch" };
   }
 
+  // fallbackKey: { components: [{ label, colA, colB, normVariant }] } — an ordered,
+  // user-editable list rather than fixed Subject/Visit/Sample-type roles, since the
+  // right combination genuinely varies by study and by which two sources are being
+  // merged (Subject+Visit+Timepoint and Subject+Collection date+Collection time are
+  // both real examples, not just Subject+Visit+Sample type). Components are joined
+  // with "|" after normalizing each with its own chosen variant (default trim-upper).
+  // Deliberately NOT offered: date/datetime/time/contains as a component's comparison
+  // — a fallback key is still an *identity* key, so it stays restricted to the same
+  // strict normalized-equality variants as the primary key, for the same reason
+  // "contains" is barred from identity matching elsewhere in this file: a tolerant
+  // match here risks silently linking two different subjects' records.
+  function keyComponentsLabel(components) {
+    return components.map((c) => c.label).join(" + ");
+  }
+  function compositeNorm(row, components, side) {
+    return components.map((c) => {
+      const col = side === "A" ? c.colA : c.colB;
+      const normFn = normFnFor(c.normVariant || "trim-upper");
+      return normFn(row[col]);
+    }).join("|");
+  }
+  // Accepts either the simple single-column shape ({colA,colB,normVariant}, the
+  // common case — a single barcode/accession column) or the composite shape
+  // ({components:[...]}, needed when the "unique key" genuinely requires more
+  // than one variable, e.g. EDC's accession-number-+-timepoint key, which has no
+  // single column that's unique on its own). Both end up as a components list so
+  // buildIndex/duplicate-detection/matching all go through one code path.
+  function normalizeKeySpec(keySpec, defaultLabel) {
+    if (!keySpec) return [];
+    if (keySpec.components) return keySpec.components.filter((c) => c.colA && c.colB);
+    if (keySpec.colA && keySpec.colB) return [{ label: defaultLabel || "Key", colA: keySpec.colA, colB: keySpec.colB, normVariant: keySpec.normVariant }];
+    return [];
+  }
+  function buildCompositeIndex(rows, components, side) {
+    const idx = new Map();
+    rows.forEach((row, i) => {
+      const key = compositeNorm(row, components, side);
+      if (!key.replace(/\|/g, "")) return; // every component blank — not a usable key
+      if (!idx.has(key)) idx.set(key, []);
+      idx.get(key).push(i);
+    });
+    return idx;
+  }
+
   function reconcile(opts) {
     const { rowsA, rowsB, primaryKey, fallbackKey, demographicMappings = [] } = opts;
-    const normFn = normFnFor(primaryKey.normVariant);
-    const idxA = buildIndex(rowsA, primaryKey.colA, normFn);
-    const idxB = buildIndex(rowsB, primaryKey.colB, normFn);
+    const primaryComponents = normalizeKeySpec(primaryKey, "Primary key");
+    const hasPrimary = primaryComponents.length > 0;
+    const idxA = hasPrimary ? buildCompositeIndex(rowsA, primaryComponents, "A") : new Map();
+    const idxB = hasPrimary ? buildCompositeIndex(rowsB, primaryComponents, "B") : new Map();
 
     const matchedHigh = [];
     const duplicates = [];
     const unmatchedAIdx = new Set(rowsA.map((_, i) => i));
     const unmatchedBIdx = new Set(rowsB.map((_, i) => i));
+    const primaryKeyLabel = hasPrimary
+      ? (primaryKey.components ? keyComponentsLabel(primaryComponents) : `${primaryKey.colA} / ${primaryKey.colB}`)
+      : null;
 
     for (const [key, aIdxs] of idxA.entries()) {
       if (aIdxs.length > 1) duplicates.push({ side: "A", key, count: aIdxs.length, rows: aIdxs });
@@ -382,25 +453,26 @@
         label: m.label,
         ...compareField(rowA[m.colA], rowB[m.colB], m.type, m.toleranceDays),
       }));
-      matchedHigh.push({ key, rowA, rowB, confidence: "high", fieldResults });
+      matchedHigh.push({ key, rowA, rowB, confidence: "high", keyLabel: primaryKeyLabel, fieldResults });
     }
 
     // tiered fallback match on remaining unmatched rows
     const matchedLow = [];
-    if (fallbackKey && fallbackKey.subject && fallbackKey.visit) {
-      const fbNorm = (row, subjCol, visitCol, stCol) =>
-        [normTrimUpper(row[subjCol]), normTrimUpper(row[visitCol]), stCol ? normTrimUpper(row[stCol]) : ""].join("|");
-
+    const components = normalizeKeySpec(fallbackKey, "Fallback key");
+    if (components.length >= 1) {
+      const keyLabel = keyComponentsLabel(components);
       const remA = [...unmatchedAIdx];
       const remB = [...unmatchedBIdx];
       const fbIdxA = new Map();
       remA.forEach((i) => {
-        const k = fbNorm(rowsA[i], fallbackKey.subject.colA, fallbackKey.visit.colA, fallbackKey.sampleType && fallbackKey.sampleType.colA);
+        const k = compositeNorm(rowsA[i], components, "A");
+        if (!k.replace(/\|/g, "")) return; // every component blank — not a usable key
         if (!fbIdxA.has(k)) fbIdxA.set(k, []);
         fbIdxA.get(k).push(i);
       });
       remB.forEach((i) => {
-        const k = fbNorm(rowsB[i], fallbackKey.subject.colB, fallbackKey.visit.colB, fallbackKey.sampleType && fallbackKey.sampleType.colB);
+        const k = compositeNorm(rowsB[i], components, "B");
+        if (!k.replace(/\|/g, "")) return;
         if (fbIdxA.has(k)) {
           const aList = fbIdxA.get(k);
           if (aList.length) {
@@ -412,7 +484,7 @@
               label: m.label,
               ...compareField(rowA[m.colA], rowB[m.colB], m.type, m.toleranceDays),
             }));
-            matchedLow.push({ key: k, rowA, rowB, confidence: "low", note: "matched via fallback subject/visit key — verify identity", fieldResults });
+            matchedLow.push({ key: k, rowA, rowB, confidence: "low", keyLabel, note: `matched via fallback key (${keyLabel}) — verify identity`, fieldResults });
           }
         }
       });
@@ -435,6 +507,66 @@
       },
       matchedHigh, matchedLow, missingInB, missingInA, duplicates,
     };
+  }
+
+  // ---------- chaining a stage result into a flat row list for a further merge ----------
+  // Turns a reconcile() result (A x B) into a single flat row list usable as the
+  // "left" side of a second reconcile() call against a third source (e.g. EDC).
+  // Each flattened row merges whatever fields exist (B's values first, then A's on
+  // top so A — typically the more specific/site-entered source — wins on any
+  // overlapping column name), plus hidden provenance fields (double-underscore
+  // prefixed, so they can never collide with a real header and never appear in any
+  // column-selection dropdown) carrying the original rowA/rowB and how stage 1
+  // resolved, so the final per-sample view can still show every source's columns
+  // and build an accurate Merge flag across both stages.
+  function flattenStageResult(stageResult, stageLabel) {
+    const flat = [];
+    stageResult.matchedHigh.concat(stageResult.matchedLow).forEach((m) => {
+      flat.push({
+        ...(m.rowB || {}), ...(m.rowA || {}),
+        __stage_rowA: m.rowA, __stage_rowB: m.rowB,
+        __stage_flags: [{ stage: stageLabel, method: m.confidence === "high" ? "primary key" : "fallback key", keyLabel: m.keyLabel }],
+        __stage_fieldResults: m.fieldResults,
+        __stage_key: m.key,
+      });
+    });
+    stageResult.missingInB.forEach((e) => { // present in A only
+      flat.push({ ...e.row, __stage_rowA: e.row, __stage_rowB: null, __stage_flags: [{ stage: stageLabel, method: "unmatched", keyLabel: null }], __stage_fieldResults: [], __stage_key: null });
+    });
+    stageResult.missingInA.forEach((e) => { // present in B only
+      flat.push({ ...e.row, __stage_rowA: null, __stage_rowB: e.row, __stage_flags: [{ stage: stageLabel, method: "unmatched", keyLabel: null }], __stage_fieldResults: [], __stage_key: null });
+    });
+    return flat;
+  }
+
+  // ---------- per-sample Reconciliation status + Query text + Merge flag ----------
+  // opts: { present: [{label, present: bool}], fieldResults: [{label,status,...}],
+  //         expectedFindings: [string], duplicate: bool, mergeFlags: [{stage,method,keyLabel}],
+  //         notApplicable: bool (true only when an explicit "not done, and absent everywhere
+  //         else" signal was configured and confirmed — never guessed) }
+  // Deliberately conservative: status is "Not applicable" only when the caller has
+  // positively confirmed that signal (e.g. an EDC "sample not done" flag); otherwise
+  // the engine only ever distinguishes Yes/No, which is honest given what it can
+  // actually know without that flag configured.
+  function computeStatusAndQuery(opts) {
+    const { present = [], fieldResults = [], expectedFindings = [], duplicate = false, mergeFlags = [], notApplicable = false } = opts;
+    const queries = [];
+    present.forEach((p) => { if (!p.present) queries.push(`Missing in ${p.label}`); });
+    fieldResults.forEach((f) => {
+      if (f.status === "mismatch") queries.push(`${f.label} mismatch`);
+    });
+    expectedFindings.forEach((msg) => queries.push(msg));
+    if (duplicate) queries.push("Duplicate key on at least one source — verify manually");
+
+    let status;
+    if (notApplicable) status = "Not applicable";
+    else status = queries.length === 0 ? "Yes" : "No";
+
+    const mergeFlagText = mergeFlags
+      .map((f) => f.keyLabel ? `${f.stage}: ${f.method} (${f.keyLabel})` : `${f.stage}: ${f.method}`)
+      .join("; ");
+
+    return { status, queryText: queries.join("; "), mergeFlagText };
   }
 
   // ---------- expected-sample reconciliation ----------
@@ -552,6 +684,7 @@
     suggestKeys, reconcile, expectedSampleCheck, compareField,
     parseCalendarDate, calendarDateToEpochDay, containsMatch,
     parseDateTime, parseTimeOfDay, dateTimeToEpochMinutes,
+    keyHealthCheck, flattenStageResult, computeStatusAndQuery,
   };
 
   if (typeof module !== "undefined" && module.exports) module.exports = P21Recon;
