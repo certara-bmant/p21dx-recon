@@ -97,6 +97,8 @@ Turning a dimension (Cohort/Period/Timepoint) off — either by unchecking the o
 | `test.js` | Node test harness. Run with `node test.js` (requires Node, no other dependencies). Verifies the key-suggestion, reconciliation, three-source chaining, and expected-sample logic against the demo dataset before it's trusted inside the browser UI. |
 | `config.schema.json` | JSON Schema for the exportable/importable configuration — see "Saving and reusing a configuration." |
 | `config.example.json` | A concrete, verified example configuration matching this demo dataset — import it after loading Demo Data to see it reproduce the same setup. |
+| `SUMMARY.md` | Plain-language, non-technical summary of the current tool. |
+| `SUMMARY_POC.md` | The original proof-of-concept summary, preserved unchanged for reference — what the tool was before the POC → MVP update. |
 
 ## Cohorts, visit qualifiers, and cross-vendor terminology
 

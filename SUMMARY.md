@@ -2,7 +2,7 @@
 
 ## Where this picks up
 
-The original proof of concept reconciled two files (a sample manifest and a lab/vendor export) entirely inside a browser tab, with no server and no stored data. A PK reconciliation group then ran a formal assessment of that POC against their real, SAS-based reconciliation process — the same assessment a data manager would have written for any vendor tool. It's a genuinely thorough piece of work: a step-by-step comparison of what the real 10-step process does against what the POC covered, tab by tab.
+The original proof of concept reconciled two files (a sample manifest and a lab/vendor export) entirely inside a browser tab, with no server and no stored data. A PK reconciliation group then ran a formal assessment of that POC against their real, SAS-based reconciliation process — the same assessment a data manager would have written for any vendor tool. It's a genuinely thorough piece of work: a step-by-step comparison of what the real 10-step process does against what the POC covered, tab by tab. (The original POC's own plain-language summary is preserved, unchanged, in `SUMMARY_POC.md` for reference.)
 
 This update is the direct response to that assessment. Nothing about the core idea changed — match on the barcode/accession number first, not subject ID; check expected samples independently of that; handle messy cohort/vendor terminology without guessing — the assessment confirmed that idea holds up. What changed is everything the assessment flagged as missing or wrong.
 
