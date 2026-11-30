@@ -81,6 +81,12 @@ This claimed-column tracking currently covers Stage 1 only (primary key, fallbac
 
 Step 5's expected-sample findings fold in at the *subject* level, not the per-record level: every existing record for a subject with a missing expected sample gets that finding appended to its query text, since a sample that was never collected at all has no row of its own in the unified table to attach the finding to. Re-run Step 5 after Step 4 and the fold-in refreshes without re-running the merge.
 
+## Expected-sample check: multiple sources in one run
+
+Step 5's "check presence in" used to be a single source dropdown — confirming a sample against all three loaded sources meant running the check three separate times and cross-referencing the findings by hand. It's now a checkbox per loaded source (Manifest, Lab, and EDC if loaded), each with its own column mapping, since sources rarely name their subject/visit/sample-type columns the same way. Check as many as you need in one run: a sample counts as found if it's present in *any* checked source (union, not intersection), which matches how the real process already treats these — a sample recorded anywhere is a sample that happened. All checked sources are still validated against the one shared sample plan. Subject identity across sources is matched after the same alphanumeric-normalized comparison used everywhere else in the tool, so cosmetic formatting differences ("S1" vs "s-1") don't split one subject into two — a genuine identifier-scheme difference across sources is not solved here (see "Known limitations").
+
+Turning a dimension (Cohort/Period/Timepoint) off — either by unchecking the only source that mapped it, or never mapping it at all — now correctly greys out that column in the sample plan table and the plan-import mapping, and the engine treats every plan value for that dimension as a wildcard rather than comparing it against an unconditionally-blank actual value. This fixes a real bug: previously, a plan with (say) period values set, checked against a source that didn't map a period column, would silently fail *every* subject's *every* plan row that used period, because the actual value was always blank while the plan's wasn't. Switching a dimension back on (mapping a real column to it) immediately re-enables genuine comparison for it again.
+
 ## Files
 
 | File | Purpose |
@@ -168,7 +174,8 @@ Deliberately still not covered, per the assessment's own findings (grouped by th
 - **No SAS7BDAT support** — CSV/XLSX only.
 - **Name-based category matching is a heuristic, not NLP** — compound header names (e.g. `SubjectSex`) are resolved with a simple token-preference rule, not true language understanding. A real deployment would want a larger synonym library; every suggestion is editable before it's used, which is the intended human-in-the-loop check.
 - **Duplicate keys pair by row order, not by additional context** — if a key is duplicated on both sides, only the first occurrence on each side is auto-matched; the rest are surfaced as both a duplicate-key finding and an unmatched record for manual review.
-- **Cohort resolution assumes one cohort per subject, read from one source at a time** — the expected-sample check doesn't cross-validate that different sources agree on a subject's cohort.
+- **Cohort resolution takes the first non-blank value found across whichever sources are checked, and doesn't cross-validate that sources agree** — if two checked sources disagree on a subject's cohort, the engine silently keeps whichever it saw first rather than flagging the conflict.
+- **Multi-source subject matching is cosmetic-formatting-tolerant only, not identifier-scheme-aware** — "S1" and "s-1" are correctly recognized as the same subject across sources, but a genuine identifier-scheme difference (e.g. one source using a site-prefixed ID the other doesn't) isn't resolved, the same limitation the merge keys themselves already have.
 - **No alias suggestions** — the value-alias table for cross-vendor qualifier terminology is entirely manual, by design (see "Cohorts, visit qualifiers, and cross-vendor terminology" above).
 - **Plan import requires Visit and Sample Type at minimum.**
 

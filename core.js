@@ -570,8 +570,22 @@
   }
 
   // ---------- expected-sample reconciliation ----------
-  // cols: { subjectCol, cohortCol, visitCol, periodCol, timepointCol, sampleTypeCol }
-  //   — cohortCol/periodCol/timepointCol are optional; pass "" or omit to skip that dimension.
+  // sources: [{ label, rows, cols }], one entry per source being checked for presence.
+  //   cols: { subjectCol, cohortCol, visitCol, periodCol, timepointCol, sampleTypeCol }
+  //   — cohortCol/periodCol/timepointCol are optional per source; pass "" or omit to skip
+  //     that dimension for that source. A sample counts as found if it's present in ANY
+  //     of the given sources (union, not intersection) — checking two or three sources at
+  //     once is meant to replace running this three times and cross-referencing by hand.
+  //     Each source may use its own column names; subject identity across sources is
+  //     matched after alphanumeric-normalization (case/punctuation-insensitive), same as
+  //     every other comparison in this tool, so "1001" and "Subj-1001" still collide if
+  //     that's genuinely the same subject, but a real identifier scheme difference is not
+  //     solved here — see README.
+  //   A dimension (cohort/period/timepoint) is only enforced against the plan if at least
+  //     one of the given sources actually maps a column for it; if none do, every plan
+  //     value for that dimension is treated as a wildcard rather than compared against an
+  //     unconditionally-blank actual value — otherwise turning a dimension off would make
+  //     every plan row that uses it silently fail for every subject.
   // plan: [{ cohort, visit, period, timepoint, sampleType, required }]
   //   — cohort/period/timepoint are optional per row. A blank value in a plan row for any
   //     of these means "applies regardless" (wildcard), so a flat plan with none of them set
@@ -579,13 +593,14 @@
   //     only applies to subjects whose resolved cohort matches it; a plan row with period/
   //     timepoint set only matches actual records that also carry that period/timepoint.
   // aliases: [{ dimension, raw, canonical }] — optional per-dimension value crosswalk applied
-  //     to the *actual data* (never the plan) before comparison. Needed because visit/timepoint/
-  //     cohort naming is realistically inconsistent across vendors/EDC — see README. Comparison
-  //     itself uses alphanumeric-normalized matching (case/punctuation-insensitive) on top of
-  //     any alias substitution, so cosmetic differences ("PRE-DOSE" vs "Pre Dose") resolve on
-  //     their own, while genuine vocabulary differences ("2H POST" vs "2hr Post-Dose") need an
-  //     explicit alias to resolve — the tool deliberately does not guess at those.
-  function expectedSampleCheck(rows, cols, plan, aliases) {
+  //     to the *actual data* (never the plan) before comparison, independent of which source
+  //     a record came from. Needed because visit/timepoint/cohort naming is realistically
+  //     inconsistent across vendors/EDC — see README. Comparison itself uses alphanumeric-
+  //     normalized matching (case/punctuation-insensitive) on top of any alias substitution,
+  //     so cosmetic differences ("PRE-DOSE" vs "Pre Dose") resolve on their own, while genuine
+  //     vocabulary differences ("2H POST" vs "2hr Post-Dose") need an explicit alias to
+  //     resolve — the tool deliberately does not guess at those.
+  function expectedSampleCheck(sources, plan, aliases) {
     const norm = normAlnumUpper;
     function resolve(dimension, rawValue) {
       const v = rawValue === undefined || rawValue === null ? "" : String(rawValue).trim();
@@ -594,24 +609,34 @@
       return hit ? hit.canonical : v;
     }
 
+    const active = (sources || []).filter((s) => s && s.rows && s.rows.length && s.cols && s.cols.subjectCol);
+    const cohortActive = active.some((s) => s.cols.cohortCol);
+    const periodActive = active.some((s) => s.cols.periodCol);
+    const timepointActive = active.some((s) => s.cols.timepointCol);
+
     const bySubject = new Map();
-    rows.forEach((r) => {
-      const subj = r[cols.subjectCol];
-      if (subj === undefined || subj === null || String(subj).trim() === "") return;
-      const key = String(subj).trim();
-      if (!bySubject.has(key)) bySubject.set(key, { cohort: "", records: [] });
-      const entry = bySubject.get(key);
-      const cohortVal = cols.cohortCol ? resolve("cohort", r[cols.cohortCol]) : "";
-      if (cohortVal && !entry.cohort) entry.cohort = cohortVal;
-      entry.records.push({
-        visit: resolve("visit", cols.visitCol ? r[cols.visitCol] : ""),
-        period: cols.periodCol ? resolve("period", r[cols.periodCol]) : "",
-        timepoint: cols.timepointCol ? resolve("timepoint", r[cols.timepointCol]) : "",
-        sampleType: resolve("sampleType", cols.sampleTypeCol ? r[cols.sampleTypeCol] : ""),
+    active.forEach((src) => {
+      src.rows.forEach((r) => {
+        const subjRaw = r[src.cols.subjectCol];
+        if (subjRaw === undefined || subjRaw === null || String(subjRaw).trim() === "") return;
+        const display = String(subjRaw).trim();
+        const key = norm(display);
+        if (!bySubject.has(key)) bySubject.set(key, { subject: display, cohort: "", records: [] });
+        const entry = bySubject.get(key);
+        const cohortVal = src.cols.cohortCol ? resolve("cohort", r[src.cols.cohortCol]) : "";
+        if (cohortVal && !entry.cohort) entry.cohort = cohortVal;
+        entry.records.push({
+          visit: resolve("visit", src.cols.visitCol ? r[src.cols.visitCol] : ""),
+          period: src.cols.periodCol ? resolve("period", r[src.cols.periodCol]) : "",
+          timepoint: src.cols.timepointCol ? resolve("timepoint", r[src.cols.timepointCol]) : "",
+          sampleType: resolve("sampleType", src.cols.sampleTypeCol ? r[src.cols.sampleTypeCol] : ""),
+          source: src.label || "",
+        });
       });
     });
 
-    function dimMatch(planVal, actualVal) {
+    function dimMatch(planVal, actualVal, dimensionActive) {
+      if (!dimensionActive) return true; // not mapped by any checked source — never penalize
       if (planVal === undefined || planVal === null || String(planVal).trim() === "") return true; // wildcard
       return norm(planVal) === norm(actualVal || "");
     }
@@ -621,14 +646,14 @@
       return norm(p.cohort) === norm(cohort);
     }
     function recordSatisfies(rec, p) {
-      return dimMatch(p.visit, rec.visit) && dimMatch(p.period, rec.period) &&
-        dimMatch(p.timepoint, rec.timepoint) && dimMatch(p.sampleType, rec.sampleType);
+      return dimMatch(p.visit, rec.visit, true) && dimMatch(p.period, rec.period, periodActive) &&
+        dimMatch(p.timepoint, rec.timepoint, timepointActive) && dimMatch(p.sampleType, rec.sampleType, true);
     }
 
-    const subjects = [...bySubject.keys()];
+    const subjectKeys = [...bySubject.keys()];
     const findings = [];
-    for (const subj of subjects) {
-      const { cohort, records } = bySubject.get(subj);
+    for (const key of subjectKeys) {
+      const { subject, cohort, records } = bySubject.get(key);
       const applicable = plan.filter((p) => planAppliesToCohort(p, cohort));
 
       applicable.forEach((p) => {
@@ -637,7 +662,7 @@
         const found = records.some((rec) => recordSatisfies(rec, p));
         if (!found) {
           findings.push({
-            subject: subj, cohort: cohort || "", visit: p.visit || "(any)",
+            subject, cohort: cohort || "", visit: p.visit || "(any)",
             period: p.period || "", timepoint: p.timepoint || "", sampleType: p.sampleType || "(any)",
             severity: required === "Y" ? "ERROR" : required === "W" ? "WARNING" : "INFO",
             issue: "Expected sample not found",
@@ -653,7 +678,7 @@
         if (!covered) {
           flagged.add(combo);
           findings.push({
-            subject: subj, cohort: cohort || "", visit: rec.visit || "", period: rec.period || "",
+            subject, cohort: cohort || "", visit: rec.visit || "", period: rec.period || "",
             timepoint: rec.timepoint || "", sampleType: rec.sampleType || "",
             severity: "INFO", issue: "Unexpected — not in sample plan",
           });
@@ -669,7 +694,7 @@
     }
 
     return {
-      subjectCount: subjects.length,
+      subjectCount: subjectKeys.length,
       findings,
       rollup: [...rollup.entries()].map(([k, count]) => {
         const [cohort, visit, period, timepoint, sampleType] = k.split("|");

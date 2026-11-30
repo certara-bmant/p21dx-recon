@@ -169,7 +169,7 @@ console.log("[PASS] Fallback subject/visit key correctly fails to rescue any rec
 
 // ---- 3. Expected-sample reconciliation (cohort-scoped, timepoint-qualified) ----
 const expCols = { subjectCol: "SiteSubjNo", cohortCol: "Cohort", visitCol: "VisitLabel", periodCol: "", timepointCol: "Timepoint", sampleTypeCol: "SpecimenType" };
-const expected = P21Recon.expectedSampleCheck(manifestRows, expCols, samplePlan);
+const expected = P21Recon.expectedSampleCheck([{ label: "Manifest", rows: manifestRows, cols: expCols }], samplePlan);
 console.log(`\nExpected-sample check across ${expected.subjectCount} subjects, ${expected.findings.length} findings.`);
 
 const subj3Missing = expected.findings.find((f) => f.subject === "07-003" && f.visit === "WEEK 8" && f.sampleType === "PK Trough" && f.severity === "ERROR");
@@ -207,7 +207,7 @@ console.log("[PASS] Timepoint-qualified plan rows (PRE-DOSE / 2H POST) match cle
 // WEEK 4 trough row with a cosmetically different timepoint spelling.
 const cosmeticRows = manifestRows.map((r) => r.SiteSubjNo === "07-001" && r.VisitLabel === "WEEK 4" && r.SpecimenType === "PK Trough"
   ? { ...r, Timepoint: "Pre Dose" } : r);
-const cosmeticCheck = P21Recon.expectedSampleCheck(cosmeticRows, expCols, samplePlan);
+const cosmeticCheck = P21Recon.expectedSampleCheck([{ label: "Manifest", rows: cosmeticRows, cols: expCols }], samplePlan);
 const cosmeticSubj001 = cosmeticCheck.findings.filter((f) => f.subject === "07-001");
 assert.strictEqual(cosmeticSubj001.length, 0, "cosmetic timepoint spelling ('Pre Dose' vs 'PRE-DOSE') must still match without an alias");
 console.log("[PASS] Cosmetic formatting differences in qualifier values (case/punctuation) resolve without an alias.");
@@ -217,12 +217,12 @@ console.log("[PASS] Cosmetic formatting differences in qualifier values (case/pu
 // limitation: the tool flags real terminology gaps rather than guessing at them.
 const vocabRows = manifestRows.map((r) => r.SiteSubjNo === "07-001" && r.VisitLabel === "WEEK 4" && r.SpecimenType === "PK Trough"
   ? { ...r, Timepoint: "0H" } : r);
-const vocabCheckNoAlias = P21Recon.expectedSampleCheck(vocabRows, expCols, samplePlan);
+const vocabCheckNoAlias = P21Recon.expectedSampleCheck([{ label: "Manifest", rows: vocabRows, cols: expCols }], samplePlan);
 const vocabFindingNoAlias = vocabCheckNoAlias.findings.filter((f) => f.subject === "07-001");
 assert.ok(vocabFindingNoAlias.length > 0, "a genuine vocabulary difference ('0H' vs 'PRE-DOSE') must NOT silently resolve");
 
 const aliases = [{ dimension: "timepoint", raw: "0H", canonical: "PRE-DOSE" }];
-const vocabCheckWithAlias = P21Recon.expectedSampleCheck(vocabRows, expCols, samplePlan, aliases);
+const vocabCheckWithAlias = P21Recon.expectedSampleCheck([{ label: "Manifest", rows: vocabRows, cols: expCols }], samplePlan, aliases);
 const vocabFindingWithAlias = vocabCheckWithAlias.findings.filter((f) => f.subject === "07-001");
 assert.strictEqual(vocabFindingWithAlias.length, 0, "an explicit value alias should resolve the genuine vocabulary difference");
 console.log("[PASS] Genuine cross-vendor vocabulary differences are flagged, not guessed — and resolve once an explicit alias is supplied.");
@@ -339,5 +339,52 @@ const confirmedNotDone = P21Recon.computeStatusAndQuery({
 });
 assert.strictEqual(confirmedNotDone.status, "Not applicable");
 console.log("[PASS] computeStatusAndQuery: Yes/No reflect presence + field mismatches; 'Not applicable' requires an explicit confirmed signal, never a guess.");
+
+// ---- 9. expectedSampleCheck: checking multiple sources at once (union, not intersection) ----
+// Replaces running the check three times and cross-referencing by hand: a sample counts
+// as found if it's present in ANY of the checked sources. Subject S1 is "known" to source A
+// via an unrelated Screening record, but their actual W1/PK sample only shows up in source
+// B's data (e.g. EDC) — checking A alone must miss it; checking A+B together must find it.
+const multiSourcePlan = [{ cohort: "", visit: "W1", period: "", timepoint: "", sampleType: "PK", required: "Y" }];
+const srcA_subjOnly = { label: "Manifest", rows: [{ Subj: "S1", Visit: "Screening", Type: "Demo" }], cols: { subjectCol: "Subj", visitCol: "Visit", sampleTypeCol: "Type", cohortCol: "", periodCol: "", timepointCol: "" } };
+const srcB_sample = { label: "EDC", rows: [{ Subj: "S1", Visit: "W1", Type: "PK" }], cols: { subjectCol: "Subj", visitCol: "Visit", sampleTypeCol: "Type", cohortCol: "", periodCol: "", timepointCol: "" } };
+const singleSourceCheck = P21Recon.expectedSampleCheck([srcA_subjOnly], multiSourcePlan);
+assert.ok(singleSourceCheck.findings.some((f) => f.subject === "S1" && f.issue === "Expected sample not found"), "checking only source A (whose only S1 record is unrelated to the plan) should flag W1/PK as missing");
+const multiSourceCheck = P21Recon.expectedSampleCheck([srcA_subjOnly, srcB_sample], multiSourcePlan);
+assert.strictEqual(multiSourceCheck.findings.filter((f) => f.issue === "Expected sample not found").length, 0, "checking both sources together should find S1's W1/PK sample (it's in source B) and stop flagging it missing");
+console.log("[PASS] Checking multiple sources in one run finds a sample present in ANY of them, instead of requiring N separate runs cross-referenced by hand.");
+
+// ---- 10. expectedSampleCheck: a dimension nobody maps must not silently fail every subject ----
+// The bug Ben caught: if "Period" is turned off (no checked source maps a period column)
+// but the plan still has period-specific rows (e.g. imported from a file that had a period
+// column before Period was switched off), those rows must be treated as wildcards rather
+// than compared against an unconditionally-blank actual value — otherwise every subject
+// would be falsely flagged "missing" for a dimension nobody is even checking.
+const periodOffSource = { label: "Manifest", rows: [{ Subj: "S1", Visit: "W1", Type: "PK" }], cols: { subjectCol: "Subj", visitCol: "Visit", sampleTypeCol: "Type", cohortCol: "", periodCol: "", timepointCol: "" } };
+const periodSpecificPlan = [{ cohort: "", visit: "W1", period: "Period 1", timepoint: "", sampleType: "PK", required: "Y" }];
+const periodOffCheck = P21Recon.expectedSampleCheck([periodOffSource], periodSpecificPlan);
+assert.strictEqual(periodOffCheck.findings.length, 0, "a period-specific plan row must not falsely fail when no checked source maps a period column at all");
+// But if a source DOES map period, and the actual value genuinely doesn't match the plan,
+// it must still be correctly flagged — the fix is "dimension inactive", not "always lenient".
+const periodOnSource = { label: "Manifest", rows: [{ Subj: "S1", Visit: "W1", Type: "PK", Per: "Period 2" }], cols: { subjectCol: "Subj", visitCol: "Visit", sampleTypeCol: "Type", periodCol: "Per", cohortCol: "", timepointCol: "" } };
+const periodOnCheck = P21Recon.expectedSampleCheck([periodOnSource], periodSpecificPlan);
+assert.ok(periodOnCheck.findings.some((f) => f.subject === "S1"), "a genuine period mismatch must still be flagged once a source actually maps that dimension");
+console.log("[PASS] Turning a dimension off (no source maps it) treats it as a wildcard instead of falsely failing every subject; a real mismatch once mapped is still caught.");
+
+// ---- 11. expectedSampleCheck: subject identity matches across sources despite formatting ----
+// Different sources often format the same subject ID differently (e.g. "S1" vs "s-1").
+// Subject matching across sources uses the same alphanumeric-normalized comparison as
+// everything else in this tool, so these must be recognized as the same subject rather
+// than silently treated as two distinct ones (which would wrongly double-count or miss).
+const fmtSourceA = { label: "Manifest", rows: [{ Subj: "S-1", Visit: "W1", Type: "PK" }], cols: { subjectCol: "Subj", visitCol: "Visit", sampleTypeCol: "Type", cohortCol: "", periodCol: "", timepointCol: "" } };
+const fmtSourceB = { label: "EDC", rows: [{ Subj: "s1", Visit: "W2", Type: "PK2" }], cols: { subjectCol: "Subj", visitCol: "Visit", sampleTypeCol: "Type", cohortCol: "", periodCol: "", timepointCol: "" } };
+const fmtPlan = [
+  { cohort: "", visit: "W1", period: "", timepoint: "", sampleType: "PK", required: "Y" },
+  { cohort: "", visit: "W2", period: "", timepoint: "", sampleType: "PK2", required: "Y" },
+];
+const fmtCheck = P21Recon.expectedSampleCheck([fmtSourceA, fmtSourceB], fmtPlan);
+assert.strictEqual(fmtCheck.subjectCount, 1, "'S-1' and 's1' should be recognized as the same subject across sources (cosmetic formatting only)");
+assert.strictEqual(fmtCheck.findings.length, 0, "the same subject's records from both sources together should satisfy both plan rows");
+console.log("[PASS] Subject identity across checked sources tolerates cosmetic formatting differences, same as every other comparison in this tool.");
 
 console.log("\nALL TESTS PASSED");

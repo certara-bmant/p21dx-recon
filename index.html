@@ -213,19 +213,9 @@
     <h2>Step 5 — Expected-sample reconciliation</h2>
     <p class="hint">Independent of the identity-matching problem above: this checks whether each subject has every sample their cohort's plan expects — the same question as "were these samples expected, and do they exist." A plan (and any value aliases below) is safe to store/reuse — it's a protocol template, not subject data.</p>
 
-    <div class="keyrow">
-      <label>Check presence in:</label>
-      <select id="expSource"><option value="A">Source A</option><option value="B">Source B</option></select>
-      <label style="margin-left:14px;">Subject col:</label><select id="expSubjCol"></select>
-      <label>Visit col:</label><select id="expVisitCol"></select>
-      <label>Sample type col:</label><select id="expTypeCol"></select>
-    </div>
-    <div class="keyrow">
-      <label>Cohort/arm col:</label><select id="expCohortCol"></select>
-      <label style="margin-left:14px;">Period col:</label><select id="expPeriodCol"></select>
-      <label style="margin-left:14px;">Timepoint col:</label><select id="expTimepointCol"></select>
-      <span class="small">All three optional — pick "— none —" if the study doesn't need that dimension.</span>
-    </div>
+    <h2 style="margin-top:18px;">Check presence in</h2>
+    <p class="hint">Check as many loaded sources as you need in one run — a sample counts as found if it appears in <em>any</em> source checked below, so you don't have to run this three times and cross-reference by hand. Each source maps its own columns (names don't need to match across sources).</p>
+    <div id="expSourceBlocks"></div>
 
     <h2 style="margin-top:18px;">Sample plan</h2>
     <p class="hint">Edit inline, or import a plan file below (columns can be named anything — you map them). Cohort/Period/Timepoint are optional per row: leave blank to mean "applies regardless." Required: Y = error if missing, W = warning, O = optional/informational.</p>
@@ -840,8 +830,22 @@
   }
 
   // ---------- expected-sample reconciliation ----------
-  // cols: { subjectCol, cohortCol, visitCol, periodCol, timepointCol, sampleTypeCol }
-  //   — cohortCol/periodCol/timepointCol are optional; pass "" or omit to skip that dimension.
+  // sources: [{ label, rows, cols }], one entry per source being checked for presence.
+  //   cols: { subjectCol, cohortCol, visitCol, periodCol, timepointCol, sampleTypeCol }
+  //   — cohortCol/periodCol/timepointCol are optional per source; pass "" or omit to skip
+  //     that dimension for that source. A sample counts as found if it's present in ANY
+  //     of the given sources (union, not intersection) — checking two or three sources at
+  //     once is meant to replace running this three times and cross-referencing by hand.
+  //     Each source may use its own column names; subject identity across sources is
+  //     matched after alphanumeric-normalization (case/punctuation-insensitive), same as
+  //     every other comparison in this tool, so "1001" and "Subj-1001" still collide if
+  //     that's genuinely the same subject, but a real identifier scheme difference is not
+  //     solved here — see README.
+  //   A dimension (cohort/period/timepoint) is only enforced against the plan if at least
+  //     one of the given sources actually maps a column for it; if none do, every plan
+  //     value for that dimension is treated as a wildcard rather than compared against an
+  //     unconditionally-blank actual value — otherwise turning a dimension off would make
+  //     every plan row that uses it silently fail for every subject.
   // plan: [{ cohort, visit, period, timepoint, sampleType, required }]
   //   — cohort/period/timepoint are optional per row. A blank value in a plan row for any
   //     of these means "applies regardless" (wildcard), so a flat plan with none of them set
@@ -849,13 +853,14 @@
   //     only applies to subjects whose resolved cohort matches it; a plan row with period/
   //     timepoint set only matches actual records that also carry that period/timepoint.
   // aliases: [{ dimension, raw, canonical }] — optional per-dimension value crosswalk applied
-  //     to the *actual data* (never the plan) before comparison. Needed because visit/timepoint/
-  //     cohort naming is realistically inconsistent across vendors/EDC — see README. Comparison
-  //     itself uses alphanumeric-normalized matching (case/punctuation-insensitive) on top of
-  //     any alias substitution, so cosmetic differences ("PRE-DOSE" vs "Pre Dose") resolve on
-  //     their own, while genuine vocabulary differences ("2H POST" vs "2hr Post-Dose") need an
-  //     explicit alias to resolve — the tool deliberately does not guess at those.
-  function expectedSampleCheck(rows, cols, plan, aliases) {
+  //     to the *actual data* (never the plan) before comparison, independent of which source
+  //     a record came from. Needed because visit/timepoint/cohort naming is realistically
+  //     inconsistent across vendors/EDC — see README. Comparison itself uses alphanumeric-
+  //     normalized matching (case/punctuation-insensitive) on top of any alias substitution,
+  //     so cosmetic differences ("PRE-DOSE" vs "Pre Dose") resolve on their own, while genuine
+  //     vocabulary differences ("2H POST" vs "2hr Post-Dose") need an explicit alias to
+  //     resolve — the tool deliberately does not guess at those.
+  function expectedSampleCheck(sources, plan, aliases) {
     const norm = normAlnumUpper;
     function resolve(dimension, rawValue) {
       const v = rawValue === undefined || rawValue === null ? "" : String(rawValue).trim();
@@ -864,24 +869,34 @@
       return hit ? hit.canonical : v;
     }
 
+    const active = (sources || []).filter((s) => s && s.rows && s.rows.length && s.cols && s.cols.subjectCol);
+    const cohortActive = active.some((s) => s.cols.cohortCol);
+    const periodActive = active.some((s) => s.cols.periodCol);
+    const timepointActive = active.some((s) => s.cols.timepointCol);
+
     const bySubject = new Map();
-    rows.forEach((r) => {
-      const subj = r[cols.subjectCol];
-      if (subj === undefined || subj === null || String(subj).trim() === "") return;
-      const key = String(subj).trim();
-      if (!bySubject.has(key)) bySubject.set(key, { cohort: "", records: [] });
-      const entry = bySubject.get(key);
-      const cohortVal = cols.cohortCol ? resolve("cohort", r[cols.cohortCol]) : "";
-      if (cohortVal && !entry.cohort) entry.cohort = cohortVal;
-      entry.records.push({
-        visit: resolve("visit", cols.visitCol ? r[cols.visitCol] : ""),
-        period: cols.periodCol ? resolve("period", r[cols.periodCol]) : "",
-        timepoint: cols.timepointCol ? resolve("timepoint", r[cols.timepointCol]) : "",
-        sampleType: resolve("sampleType", cols.sampleTypeCol ? r[cols.sampleTypeCol] : ""),
+    active.forEach((src) => {
+      src.rows.forEach((r) => {
+        const subjRaw = r[src.cols.subjectCol];
+        if (subjRaw === undefined || subjRaw === null || String(subjRaw).trim() === "") return;
+        const display = String(subjRaw).trim();
+        const key = norm(display);
+        if (!bySubject.has(key)) bySubject.set(key, { subject: display, cohort: "", records: [] });
+        const entry = bySubject.get(key);
+        const cohortVal = src.cols.cohortCol ? resolve("cohort", r[src.cols.cohortCol]) : "";
+        if (cohortVal && !entry.cohort) entry.cohort = cohortVal;
+        entry.records.push({
+          visit: resolve("visit", src.cols.visitCol ? r[src.cols.visitCol] : ""),
+          period: src.cols.periodCol ? resolve("period", r[src.cols.periodCol]) : "",
+          timepoint: src.cols.timepointCol ? resolve("timepoint", r[src.cols.timepointCol]) : "",
+          sampleType: resolve("sampleType", src.cols.sampleTypeCol ? r[src.cols.sampleTypeCol] : ""),
+          source: src.label || "",
+        });
       });
     });
 
-    function dimMatch(planVal, actualVal) {
+    function dimMatch(planVal, actualVal, dimensionActive) {
+      if (!dimensionActive) return true; // not mapped by any checked source — never penalize
       if (planVal === undefined || planVal === null || String(planVal).trim() === "") return true; // wildcard
       return norm(planVal) === norm(actualVal || "");
     }
@@ -891,14 +906,14 @@
       return norm(p.cohort) === norm(cohort);
     }
     function recordSatisfies(rec, p) {
-      return dimMatch(p.visit, rec.visit) && dimMatch(p.period, rec.period) &&
-        dimMatch(p.timepoint, rec.timepoint) && dimMatch(p.sampleType, rec.sampleType);
+      return dimMatch(p.visit, rec.visit, true) && dimMatch(p.period, rec.period, periodActive) &&
+        dimMatch(p.timepoint, rec.timepoint, timepointActive) && dimMatch(p.sampleType, rec.sampleType, true);
     }
 
-    const subjects = [...bySubject.keys()];
+    const subjectKeys = [...bySubject.keys()];
     const findings = [];
-    for (const subj of subjects) {
-      const { cohort, records } = bySubject.get(subj);
+    for (const key of subjectKeys) {
+      const { subject, cohort, records } = bySubject.get(key);
       const applicable = plan.filter((p) => planAppliesToCohort(p, cohort));
 
       applicable.forEach((p) => {
@@ -907,7 +922,7 @@
         const found = records.some((rec) => recordSatisfies(rec, p));
         if (!found) {
           findings.push({
-            subject: subj, cohort: cohort || "", visit: p.visit || "(any)",
+            subject, cohort: cohort || "", visit: p.visit || "(any)",
             period: p.period || "", timepoint: p.timepoint || "", sampleType: p.sampleType || "(any)",
             severity: required === "Y" ? "ERROR" : required === "W" ? "WARNING" : "INFO",
             issue: "Expected sample not found",
@@ -923,7 +938,7 @@
         if (!covered) {
           flagged.add(combo);
           findings.push({
-            subject: subj, cohort: cohort || "", visit: rec.visit || "", period: rec.period || "",
+            subject, cohort: cohort || "", visit: rec.visit || "", period: rec.period || "",
             timepoint: rec.timepoint || "", sampleType: rec.sampleType || "",
             severity: "INFO", issue: "Unexpected — not in sample plan",
           });
@@ -939,7 +954,7 @@
     }
 
     return {
-      subjectCount: subjects.length,
+      subjectCount: subjectKeys.length,
       findings,
       rollup: [...rollup.entries()].map(([k, count]) => {
         const [cohort, visit, period, timepoint, sampleType] = k.split("|");
@@ -1225,6 +1240,12 @@
     valueAliases: [],
     planImport: null,
     analystName: "",
+    expSources: {
+      A: { enabled: true, subjectCol: "", visitCol: "", sampleTypeCol: "", cohortCol: "", periodCol: "", timepointCol: "" },
+      B: { enabled: false, subjectCol: "", visitCol: "", sampleTypeCol: "", cohortCol: "", periodCol: "", timepointCol: "" },
+      C: { enabled: false, subjectCol: "", visitCol: "", sampleTypeCol: "", cohortCol: "", periodCol: "", timepointCol: "" },
+    },
+    expectedSourceConfigs: [],
   };
 
   function renderStepper(active) {
@@ -1757,14 +1778,21 @@
   // a given pair of rows belongs to. Subject-level, not record-level: every final
   // record for that subject gets the same fold-in messages, since a sample that
   // was never collected at all has no row of its own to attach the finding to.
-  function lookupExpectedFindings(rowA, rowB) {
-    if (!state.expectedResult || !state.expectedSubjectCol) return [];
-    const row = state.expectedSourceIsA ? rowA : rowB;
-    if (!row) return [];
-    const subjVal = String(row[state.expectedSubjectCol] || "").trim();
+  function lookupExpectedFindings(rowA, rowB, rowC) {
+    if (!state.expectedResult || !state.expectedSourceConfigs || !state.expectedSourceConfigs.length) return [];
+    const rowsByKey = { A: rowA, B: rowB, C: rowC };
+    let subjVal = "";
+    for (const cfg of state.expectedSourceConfigs) {
+      const row = rowsByKey[cfg.sourceKey];
+      if (row && cfg.subjectCol && String(row[cfg.subjectCol] || "").trim()) {
+        subjVal = String(row[cfg.subjectCol]).trim();
+        break;
+      }
+    }
     if (!subjVal) return [];
+    const subjNorm = P21Recon.normAlnumUpper(subjVal);
     return state.expectedResult.findings
-      .filter((f) => f.issue === "Expected sample not found" && String(f.subject).trim() === subjVal)
+      .filter((f) => f.issue === "Expected sample not found" && P21Recon.normAlnumUpper(f.subject) === subjNorm)
       .map((f) => `Expected sample not found: ${f.visit}${f.timepoint ? "/" + f.timepoint : ""} ${f.sampleType}`);
   }
 
@@ -1781,7 +1809,7 @@
       if (labelC) present.push({ label: labelC, present: !!rowC });
       const dupe1 = dupeKey ? stage1.duplicates.some((d) => d.key === dupeKey) : false;
       const dupe2 = (stage2 && dupeKey) ? stage2.duplicates.some((d) => d.key === dupeKey) : false;
-      const expected = lookupExpectedFindings(rowA, rowB);
+      const expected = lookupExpectedFindings(rowA, rowB, rowC);
       const { status, queryText, mergeFlagText } = P21Recon.computeStatusAndQuery({
         present, fieldResults, expectedFindings: expected,
         duplicate: dupe1 || dupe2, mergeFlags: flags, notApplicable: !!forceNotApplicable,
@@ -1890,18 +1918,91 @@
   $("backTo4").addEventListener("click", () => goToStep(4));
 
   // ---------- Step 5: expected sample ----------
-  function populateExpectedCols() {
-    const src = $("expSource").value === "A" ? state.fileA : state.fileB;
-    const guessRequired = (cat) => src.headers.find((h) => P21Recon.categoryForHeader(h).category === cat) || src.headers[0];
-    const guessOptional = (cat) => src.headers.find((h) => P21Recon.categoryForHeader(h).category === cat) || "";
-    fillSelect($("expSubjCol"), src.headers, guessRequired("SUBJECT"));
-    fillSelect($("expVisitCol"), src.headers, guessRequired("VISIT"));
-    fillSelect($("expTypeCol"), src.headers, guessRequired("SAMPLETYPE"));
-    fillSelect($("expCohortCol"), src.headers, guessOptional("COHORT"));
-    fillSelect($("expPeriodCol"), src.headers, guessOptional("PERIOD"));
-    fillSelect($("expTimepointCol"), src.headers, guessOptional("TIMEPOINT"));
+  // Which sources are even loaded and eligible to be checked (A/B always; C only if loaded).
+  function expSourceList() {
+    const list = [{ key: "A", file: state.fileA }, { key: "B", file: state.fileB }];
+    if (state.fileC) list.push({ key: "C", file: state.fileC });
+    return list;
   }
-  $("expSource").addEventListener("change", populateExpectedCols);
+
+  // A dimension (cohort/period/timepoint) is only meaningful to the plan if at least one
+  // *checked* source actually maps a column for it — otherwise every plan row that uses it
+  // would silently fail for every subject (see core.js). Used to grey out the plan table /
+  // import mapping for a dimension nobody is checking, so stray values don't invite confusion.
+  function activeExpDimensions() {
+    const enabled = Object.values(state.expSources).filter((c) => c.enabled);
+    return {
+      cohort: enabled.some((c) => c.cohortCol),
+      period: enabled.some((c) => c.periodCol),
+      timepoint: enabled.some((c) => c.timepointCol),
+    };
+  }
+  function updatePlanDimensionAvailability() {
+    const active = activeExpDimensions();
+    [["cohort", "planMapCohort", "(any)"], ["period", "planMapPeriod", "(not checked above)"], ["timepoint", "planMapTimepoint", "(not checked above)"]]
+      .forEach(([dim, mapId, offPlaceholder]) => {
+        document.querySelectorAll(`#planTable input[data-field="${dim}"]`).forEach((inp) => {
+          inp.disabled = !active[dim];
+          inp.placeholder = active[dim] ? (dim === "cohort" ? "(any)" : "") : offPlaceholder;
+        });
+        const mapSel = $(mapId);
+        if (mapSel) mapSel.disabled = !active[dim];
+      });
+  }
+
+  function renderExpSourceBlocks() {
+    const list = expSourceList();
+    $("expSourceBlocks").innerHTML = list.map(({ key, file }, i) => {
+      const cfg = state.expSources[key];
+      return `
+      <div class="exp-source-block" data-source="${key}" style="${i > 0 ? "margin-top:14px; border-top:1px solid var(--border); padding-top:14px;" : ""}">
+        <label><input type="checkbox" data-role="enabled" ${cfg.enabled ? "checked" : ""}> Check <strong>${esc(file.label)}</strong></label>
+        <div class="exp-source-cols" data-cols-for="${key}" style="${cfg.enabled ? "" : "display:none;"} margin-top:8px;">
+          <div class="keyrow">
+            <label>Subject col:</label><select data-role="subjectCol"></select>
+            <label>Visit col:</label><select data-role="visitCol"></select>
+            <label>Sample type col:</label><select data-role="sampleTypeCol"></select>
+          </div>
+          <div class="keyrow">
+            <label>Cohort/arm col:</label><select data-role="cohortCol"></select>
+            <label style="margin-left:14px;">Period col:</label><select data-role="periodCol"></select>
+            <label style="margin-left:14px;">Timepoint col:</label><select data-role="timepointCol"></select>
+            <span class="small">All three optional — pick "— none —" if this source doesn't carry that dimension.</span>
+          </div>
+        </div>
+      </div>`;
+    }).join("");
+
+    list.forEach(({ key, file }) => {
+      const cfg = state.expSources[key];
+      const guessRequired = (cat) => file.headers.find((h) => P21Recon.categoryForHeader(h).category === cat) || file.headers[0];
+      const guessOptional = (cat) => file.headers.find((h) => P21Recon.categoryForHeader(h).category === cat) || "";
+      const block = document.querySelector(`.exp-source-block[data-source="${key}"]`);
+      fillSelect(block.querySelector('[data-role="subjectCol"]'), file.headers, cfg.subjectCol || guessRequired("SUBJECT"));
+      fillSelect(block.querySelector('[data-role="visitCol"]'), file.headers, cfg.visitCol || guessRequired("VISIT"));
+      fillSelect(block.querySelector('[data-role="sampleTypeCol"]'), file.headers, cfg.sampleTypeCol || guessRequired("SAMPLETYPE"));
+      fillSelect(block.querySelector('[data-role="cohortCol"]'), file.headers, cfg.cohortCol || guessOptional("COHORT"));
+      fillSelect(block.querySelector('[data-role="periodCol"]'), file.headers, cfg.periodCol || guessOptional("PERIOD"));
+      fillSelect(block.querySelector('[data-role="timepointCol"]'), file.headers, cfg.timepointCol || guessOptional("TIMEPOINT"));
+      ["subjectCol", "visitCol", "sampleTypeCol", "cohortCol", "periodCol", "timepointCol"].forEach((role) => {
+        cfg[role] = block.querySelector(`[data-role="${role}"]`).value;
+      });
+    });
+    updatePlanDimensionAvailability();
+  }
+  $("expSourceBlocks").addEventListener("change", (e) => {
+    const block = e.target.closest(".exp-source-block");
+    if (!block) return;
+    const key = block.dataset.source;
+    const cfg = state.expSources[key];
+    if (e.target.dataset.role === "enabled") {
+      cfg.enabled = e.target.checked;
+      block.querySelector(`[data-cols-for="${key}"]`).style.display = cfg.enabled ? "" : "none";
+    } else if (e.target.dataset.role) {
+      cfg[e.target.dataset.role] = e.target.value;
+    }
+    updatePlanDimensionAvailability();
+  });
 
   function renderPlanTable() {
     $("planTable").innerHTML = `<tr><th>Cohort/Arm</th><th>Visit</th><th>Period</th><th>Timepoint</th><th>Sample Type</th><th>Required (Y/W/O/N)</th><th></th></tr>` +
@@ -1914,6 +2015,7 @@
         <td><input data-field="required" value="${esc(p.required)}" style="width:60px"></td>
         <td><button class="btn secondary removePlanRow" style="padding:3px 8px;">✕</button></td>
       </tr>`).join("");
+    updatePlanDimensionAvailability();
   }
   $("planTable").addEventListener("input", (e) => {
     const tr = e.target.closest("tr[data-idx]");
@@ -1948,12 +2050,14 @@
       fillSelect($("planMapType"), parsed.headers, guess("SAMPLETYPE"));
       fillSelect($("planMapRequired"), parsed.headers, parsed.headers.find((h) => /required/i.test(h)) || "");
       $("planMappingBox").style.display = "block";
+      updatePlanDimensionAvailability();
     }).catch((err) => { $("planFileStatus").textContent = "Error: " + err.message; });
   });
   $("applyPlanMappingBtn").addEventListener("click", () => {
+    const active = activeExpDimensions();
     const map = {
-      cohort: $("planMapCohort").value, visit: $("planMapVisit").value,
-      period: $("planMapPeriod").value, timepoint: $("planMapTimepoint").value,
+      cohort: active.cohort ? $("planMapCohort").value : "", visit: $("planMapVisit").value,
+      period: active.period ? $("planMapPeriod").value : "", timepoint: active.timepoint ? $("planMapTimepoint").value : "",
       sampleType: $("planMapType").value, required: $("planMapRequired").value,
     };
     if (!map.visit || !map.sampleType) { alert("Visit and Sample Type columns are required to import a plan."); return; }
@@ -2005,33 +2109,40 @@
   });
 
   function populateStep5() {
-    populateExpectedCols();
+    renderExpSourceBlocks();
     renderPlanTable();
     renderAliasTable();
   }
 
   $("runExpectedBtn").addEventListener("click", () => {
-    const src = $("expSource").value === "A" ? state.fileA : state.fileB;
-    const cols = {
-      subjectCol: $("expSubjCol").value, visitCol: $("expVisitCol").value, sampleTypeCol: $("expTypeCol").value,
-      cohortCol: $("expCohortCol").value || "", periodCol: $("expPeriodCol").value || "", timepointCol: $("expTimepointCol").value || "",
-    };
+    const checked = expSourceList().filter(({ key }) => state.expSources[key].enabled);
+    if (!checked.length) { alert("Check at least one source above before running."); return; }
+    const sources = checked.map(({ key, file }) => {
+      const cfg = state.expSources[key];
+      return {
+        label: file.label, rows: file.rows,
+        cols: {
+          subjectCol: cfg.subjectCol, visitCol: cfg.visitCol, sampleTypeCol: cfg.sampleTypeCol,
+          cohortCol: cfg.cohortCol || "", periodCol: cfg.periodCol || "", timepointCol: cfg.timepointCol || "",
+        },
+      };
+    });
     const aliases = state.valueAliases.filter((a) => a.raw && a.canonical);
-    const result = P21Recon.expectedSampleCheck(src.rows, cols, state.samplePlan, aliases);
+    const result = P21Recon.expectedSampleCheck(sources, state.samplePlan, aliases);
 
     const bySeverity = { ERROR: 0, WARNING: 0, INFO: 0 };
     result.findings.forEach((f) => bySeverity[f.severity] = (bySeverity[f.severity] || 0) + 1);
 
     state.expectedResult = result;
-    state.expectedSubjectCol = cols.subjectCol;
-    state.expectedSourceIsA = $("expSource").value === "A";
+    state.expectedSourceConfigs = checked.map(({ key }) => ({ sourceKey: key, subjectCol: state.expSources[key].subjectCol }));
     // Fold these findings into Step 4's unified table (status/query per sample),
     // if a reconciliation has already been run.
     if (state.reconResult) { recomputeFinalRecords(); renderStep4(); }
 
     const dash = (v) => v ? esc(v) : "—";
+    const sourceNote = sources.map((s) => esc(s.label)).join(" + ");
     $("expectedResults").innerHTML = `
-      <div class="banner">${result.subjectCount} subjects checked · ${bySeverity.ERROR || 0} required samples missing · ${bySeverity.WARNING || 0} warnings · ${bySeverity.INFO || 0} informational</div>
+      <div class="banner">${result.subjectCount} subjects checked across ${sources.length} source${sources.length > 1 ? "s" : ""} (${sourceNote}) · ${bySeverity.ERROR || 0} required samples missing · ${bySeverity.WARNING || 0} warnings · ${bySeverity.INFO || 0} informational</div>
       <div class="btn-row" style="justify-content:flex-start;">
         <button class="btn secondary" id="exportExpectedBtn">Export Report (CSV)</button>
       </div>
