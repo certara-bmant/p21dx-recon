@@ -387,4 +387,74 @@ assert.strictEqual(fmtCheck.subjectCount, 1, "'S-1' and 's1' should be recognize
 assert.strictEqual(fmtCheck.findings.length, 0, "the same subject's records from both sources together should satisfy both plan rows");
 console.log("[PASS] Subject identity across checked sources tolerates cosmetic formatting differences, same as every other comparison in this tool.");
 
+// ---- 12. expectedSampleCheck: Cohort/Arm accepts a comma-separated list ----
+// One plan row covering "Cohort A, Cohort B" should apply to subjects in either cohort,
+// instead of needing a duplicate row per cohort — and must still correctly EXCLUDE a
+// cohort that isn't named in the list.
+const cohortListSource = {
+  label: "Manifest",
+  rows: [
+    { Subj: "S1", Cohort: "Cohort A", Visit: "W1", Type: "PK" },
+    { Subj: "S2", Cohort: "Cohort B", Visit: "W1", Type: "PK" },
+    { Subj: "S3", Cohort: "Cohort C", Visit: "W1", Type: "PK" },
+  ],
+  cols: { subjectCol: "Subj", cohortCol: "Cohort", visitCol: "Visit", sampleTypeCol: "Type", periodCol: "", timepointCol: "" },
+};
+const cohortListPlan = [{ cohort: "Cohort A, Cohort B", visit: "W1", period: "", timepoint: "", sampleType: "PK", required: "Y" }];
+const cohortListCheck = P21Recon.expectedSampleCheck([cohortListSource], cohortListPlan);
+assert.strictEqual(cohortListCheck.findings.filter((f) => f.issue === "Expected sample not found").length, 0, "Cohort A and Cohort B subjects both have the W1/PK sample required of them, satisfied — a listed-cohort row must apply to both without a duplicate row");
+const cohortListPlanSingle = [{ cohort: "Cohort A, Cohort B", visit: "W2", period: "", timepoint: "", sampleType: "PK2", required: "Y" }];
+const cohortListExclude = P21Recon.expectedSampleCheck([cohortListSource], cohortListPlanSingle);
+const cohortListSubjectsFlagged = new Set(cohortListExclude.findings.filter((f) => f.issue === "Expected sample not found").map((f) => f.subject));
+assert.ok(cohortListSubjectsFlagged.has("S1") && cohortListSubjectsFlagged.has("S2"), "Cohort A and Cohort B subjects should both be flagged missing W2/PK2");
+assert.ok(!cohortListSubjectsFlagged.has("S3"), "Cohort C subject must NOT be flagged — it isn't named in the 'Cohort A, Cohort B' list");
+console.log("[PASS] A comma-separated Cohort/Arm list on one plan row applies to every cohort named, correctly excluding cohorts not listed.");
+
+// ---- 13. expectedSampleCheck: ordinal "not yet due" via the optional plan Order column ----
+// Subject hasn't reached WEEK 8 yet (their only record is at WEEK 4) — a WEEK 8 requirement
+// should show as "Not yet due" (informational), not a real "Expected sample not found" gap.
+const orderPlan = [
+  { cohort: "", visit: "WEEK 4", period: "", timepoint: "", sampleType: "PK", required: "Y", order: "1" },
+  { cohort: "", visit: "WEEK 8", period: "", timepoint: "", sampleType: "PK", required: "Y", order: "2" },
+];
+const orderSourceMidStudy = { label: "Manifest", rows: [{ Subj: "S1", Visit: "WEEK 4", Type: "PK" }], cols: { subjectCol: "Subj", visitCol: "Visit", sampleTypeCol: "Type", cohortCol: "", periodCol: "", timepointCol: "" } };
+const orderCheckMidStudy = P21Recon.expectedSampleCheck([orderSourceMidStudy], orderPlan);
+const wk8Finding = orderCheckMidStudy.findings.find((f) => f.subject === "S1" && f.visit === "WEEK 8");
+assert.ok(wk8Finding, "WEEK 8 should still produce a finding (it's missing)");
+assert.strictEqual(wk8Finding.issue, "Not yet due", "a subject who hasn't reached WEEK 8 yet (only WEEK 4 on record) should show WEEK 8 as 'Not yet due', not a real gap");
+assert.strictEqual(wk8Finding.severity, "INFO");
+const wk4Finding = orderCheckMidStudy.findings.find((f) => f.subject === "S1" && f.visit === "WEEK 4");
+assert.strictEqual(wk4Finding, undefined, "WEEK 4 itself is present and must not be flagged");
+
+// Once the subject HAS reached (or passed) WEEK 8 — i.e. some record exists at that order
+// or later — a genuinely missing WEEK 8 sample must go back to being a real ERROR, not INFO.
+const orderSourceReachedWk8 = { label: "Manifest", rows: [{ Subj: "S1", Visit: "WEEK 8", Type: "Other" }], cols: { subjectCol: "Subj", visitCol: "Visit", sampleTypeCol: "Type", cohortCol: "", periodCol: "", timepointCol: "" } };
+const orderCheckReached = P21Recon.expectedSampleCheck([orderSourceReachedWk8], orderPlan);
+const wk8FindingReached = orderCheckReached.findings.find((f) => f.subject === "S1" && f.visit === "WEEK 8" && f.sampleType === "PK");
+assert.ok(wk8FindingReached, "WEEK 8's required PK sample is still missing and must still be flagged once the subject has reached WEEK 8");
+assert.strictEqual(wk8FindingReached.issue, "Expected sample not found", "once the subject has reached (or passed) this visit order, a genuine gap must be a real finding, not 'Not yet due'");
+console.log("[PASS] An optional plan Order column reclassifies a missing sample as 'Not yet due' only while the subject hasn't reached that visit order yet; a real gap at or past that order still flags normally.");
+
+// A plan with no Order values at all (the default, and every existing plan in this test
+// file before this section) must behave exactly as before — this feature is opt-in.
+const noOrderPlan = [{ cohort: "", visit: "WEEK 8", period: "", timepoint: "", sampleType: "PK", required: "Y" }];
+const noOrderSource = { label: "Manifest", rows: [{ Subj: "S1", Visit: "WEEK 4", Type: "PK" }], cols: { subjectCol: "Subj", visitCol: "Visit", sampleTypeCol: "Type", cohortCol: "", periodCol: "", timepointCol: "" } };
+const noOrderCheck = P21Recon.expectedSampleCheck([noOrderSource], noOrderPlan);
+assert.strictEqual(noOrderCheck.findings[0].issue, "Expected sample not found", "a plan with no Order values set must keep today's exact behavior (no 'Not yet due' reclassification)");
+console.log("[PASS] Leaving the Order column blank (the default) preserves the original missing/found behavior exactly — this feature is fully opt-in.");
+
+// ---- 14. computeStatusAndQuery: an informational note alone must not flip status to "No" ----
+const infoOnlyStatus = P21Recon.computeStatusAndQuery({
+  present: [{ label: "Manifest", present: true }, { label: "Lab", present: true }],
+  fieldResults: [], infoNotes: ["Not yet due: WEEK 8 PK Trough"], mergeFlags: [],
+});
+assert.strictEqual(infoOnlyStatus.status, "Yes", "an informational note alone (e.g. 'Not yet due') must not turn a fully-present, fully-matching record into 'No'");
+assert.ok(infoOnlyStatus.queryText.includes("Not yet due"), "the informational note should still appear in the query text for visibility");
+const infoPlusRealGap = P21Recon.computeStatusAndQuery({
+  present: [{ label: "Manifest", present: true }, { label: "Lab", present: false }],
+  fieldResults: [], infoNotes: ["Not yet due: WEEK 8 PK Trough"], mergeFlags: [],
+});
+assert.strictEqual(infoPlusRealGap.status, "No", "a genuine blocking issue alongside an informational note must still result in 'No'");
+console.log("[PASS] computeStatusAndQuery: an informational note (e.g. 'Not yet due') is shown but never on its own turns a clean record into 'No'.");
+
 console.log("\nALL TESTS PASSED");

@@ -22,6 +22,12 @@ This update is the direct response to that assessment. Nothing about the core id
 
 **A genuine bug fix.** Selecting "None" for the primary key used to leave the previous key silently in effect — the screen said "None" but the tool kept using whatever was selected before. That's fixed, and a test now specifically checks it.
 
+**Checking expected samples against more than one source at once.** Step 5 used to check only one source at a time, with no option for EDC at all — confirming a sample against all three files meant running the check three separate times and cross-referencing the results by hand. Now you tick a box per loaded source and check as many at once as you like; a sample counts as found if it turns up in any of them.
+
+**One plan row can now cover more than one cohort.** The sample plan's Cohort/Arm field accepts a list ("Cohort A, Cohort B") instead of needing a separate, identical row per cohort for a requirement that applies to several of them.
+
+**A rough first pass at "not yet due."** Giving each visit a sequence number in the plan (optional) lets the tool tell "this subject genuinely hasn't reached this visit yet" apart from "this is a missing sample," showing the former as an informational note rather than a flagged problem. It's a visit-order-based approximation, not a true calendar-date check — see "What's still not covered" below for exactly where that falls short.
+
 ## What this means in practice
 
 Click "Load Demo Data" and the demo now includes three files (manifest, lab, and a synthetic EDC extract) instead of two, with two new deliberately broken cases added to prove the new mechanics work: one sample that's genuinely never collected and is confirmed "not done" in EDC (showing up as Not applicable, not a false alarm), and one sample where EDC's own accession number has a typo — caught by the primary key failing and the fallback key correctly rescuing it, the same safety net that already existed for the manifest-vs-lab merge.
@@ -33,7 +39,7 @@ This round focused on the things the assessment flagged as structural gaps in ho
 - **No saved configuration.** Every batch still means re-entering the keys, field mappings, and plan from scratch. This is next — and safe to build, since a configuration is just settings, not subject data.
 - **No history** of past reconciliations or which files were used when.
 - **Harmonization is still limited to the expected-sample check.** A genuine vocabulary difference (one system calling a visit something different from another) only gets resolved there today, not everywhere a comparison happens.
-- **No awareness of whether a sample is simply not due yet.** The expected-sample check can't yet tell "hasn't happened yet" apart from "should have happened and didn't."
+- **"Not due yet" is now approximated, not fully solved.** You can optionally give each visit a sequence number in the plan (Screening, then WEEK 4, then WEEK 8, and so on), and a missing sample for a visit nobody's reached yet shows as an informational note instead of a flagged problem. But this only knows visit order, not actual calendar dates — so it genuinely can't tell "hasn't happened yet because the study's still running" apart from "the subject dropped out before getting there." A real fix needs each subject's own schedule compared against today's date, which is a bigger piece of work still ahead.
 - **No handling of backup samples standing in for a missing primary sample** — a real part of how PK sample management plans work, not modeled yet.
 
 None of these are signs the underlying approach doesn't work — they're the next things in line, roughly in the order above.

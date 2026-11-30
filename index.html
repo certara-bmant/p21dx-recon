@@ -218,7 +218,8 @@
     <div id="expSourceBlocks"></div>
 
     <h2 style="margin-top:18px;">Sample plan</h2>
-    <p class="hint">Edit inline, or import a plan file below (columns can be named anything — you map them). Cohort/Period/Timepoint are optional per row: leave blank to mean "applies regardless." Required: Y = error if missing, W = warning, O = optional/informational.</p>
+    <p class="hint">Edit inline, or import a plan file below (columns can be named anything — you map them). Cohort/Period/Timepoint are optional per row: leave blank to mean "applies regardless." Cohort/Arm accepts a comma-separated list ("Cohort A, Cohort B") to cover more than one cohort in a single row, instead of a duplicate row per cohort. Required: Y = error if missing, W = warning, O = optional/informational. Order is optional — see below.</p>
+    <p class="hint"><strong>Order</strong> (optional): a number giving each visit's position in sequence (e.g. Screening=1, WEEK 4=2, WEEK 8=3). If set, a missing required sample is shown as "Not yet due" (informational) rather than a real gap when the subject hasn't reached that visit order yet in any of the checked sources — leave blank to keep the plain missing/found check. This is ordinal, not calendar-date aware: it can't tell "hasn't happened yet because the study is ongoing" apart from "stopped early before reaching it" — both look identical when a subject simply has no later records.</p>
 
     <div class="keyrow">
       <label class="title" style="margin:0;">Import plan:</label>
@@ -233,6 +234,7 @@
         <label>Timepoint col:</label><select id="planMapTimepoint"></select>
         <label>Sample type col:</label><select id="planMapType"></select>
         <label>Required col:</label><select id="planMapRequired"></select>
+        <label>Order col <span class="small">(optional)</span>:</label><select id="planMapOrder"></select>
         <button class="btn secondary" id="applyPlanMappingBtn">Use this file as the plan</button>
       </div>
     </div>
@@ -809,18 +811,22 @@
   // the engine only ever distinguishes Yes/No, which is honest given what it can
   // actually know without that flag configured.
   function computeStatusAndQuery(opts) {
-    const { present = [], fieldResults = [], expectedFindings = [], duplicate = false, mergeFlags = [], notApplicable = false } = opts;
+    const { present = [], fieldResults = [], expectedFindings = [], infoNotes = [], duplicate = false, mergeFlags = [], notApplicable = false } = opts;
     const queries = [];
-    present.forEach((p) => { if (!p.present) queries.push(`Missing in ${p.label}`); });
+    let blocking = false;
+    present.forEach((p) => { if (!p.present) { queries.push(`Missing in ${p.label}`); blocking = true; } });
     fieldResults.forEach((f) => {
-      if (f.status === "mismatch") queries.push(`${f.label} mismatch`);
+      if (f.status === "mismatch") { queries.push(`${f.label} mismatch`); blocking = true; }
     });
-    expectedFindings.forEach((msg) => queries.push(msg));
-    if (duplicate) queries.push("Duplicate key on at least one source — verify manually");
+    expectedFindings.forEach((msg) => { queries.push(msg); blocking = true; });
+    // Informational notes (e.g. "Not yet due") are worth surfacing in the query text but,
+    // unlike a genuine gap, don't on their own turn a clean record into a "No".
+    infoNotes.forEach((msg) => queries.push(msg));
+    if (duplicate) { queries.push("Duplicate key on at least one source — verify manually"); blocking = true; }
 
     let status;
     if (notApplicable) status = "Not applicable";
-    else status = queries.length === 0 ? "Yes" : "No";
+    else status = blocking ? "No" : "Yes";
 
     const mergeFlagText = mergeFlags
       .map((f) => f.keyLabel ? `${f.stage}: ${f.method} (${f.keyLabel})` : `${f.stage}: ${f.method}`)
@@ -846,12 +852,15 @@
   //     value for that dimension is treated as a wildcard rather than compared against an
   //     unconditionally-blank actual value — otherwise turning a dimension off would make
   //     every plan row that uses it silently fail for every subject.
-  // plan: [{ cohort, visit, period, timepoint, sampleType, required }]
+  // plan: [{ cohort, visit, period, timepoint, sampleType, required, order }]
   //   — cohort/period/timepoint are optional per row. A blank value in a plan row for any
   //     of these means "applies regardless" (wildcard), so a flat plan with none of them set
   //     behaves exactly like the original single-schedule check. A plan row with a cohort set
-  //     only applies to subjects whose resolved cohort matches it; a plan row with period/
-  //     timepoint set only matches actual records that also carry that period/timepoint.
+  //     only applies to subjects whose resolved cohort matches it — cohort may be a single
+  //     value or a comma/semicolon-separated list ("Cohort A, Cohort B") to cover more than
+  //     one cohort without a duplicate row per cohort; a plan row with period/timepoint set
+  //     only matches actual records that also carry that period/timepoint. "order" is optional
+  //     and purely ordinal (see below) — leave it blank to keep today's exact behavior.
   // aliases: [{ dimension, raw, canonical }] — optional per-dimension value crosswalk applied
   //     to the *actual data* (never the plan) before comparison, independent of which source
   //     a record came from. Needed because visit/timepoint/cohort naming is realistically
@@ -900,14 +909,47 @@
       if (planVal === undefined || planVal === null || String(planVal).trim() === "") return true; // wildcard
       return norm(planVal) === norm(actualVal || "");
     }
+    function planCohortList(p) {
+      if (!p.cohort || String(p.cohort).trim() === "") return [];
+      return String(p.cohort).split(/[,;]/).map((s) => s.trim()).filter(Boolean);
+    }
     function planAppliesToCohort(p, cohort) {
-      if (!p.cohort || String(p.cohort).trim() === "") return true; // applies to all cohorts
+      const list = planCohortList(p);
+      if (!list.length) return true; // applies to all cohorts
       if (!cohort) return false; // plan row is cohort-specific; subject's cohort is unknown — can't confirm, so skip rather than falsely flag
-      return norm(p.cohort) === norm(cohort);
+      // A comma/semicolon-separated list ("Cohort A, Cohort B") applies to any cohort it
+      // names — lets one row cover several cohorts instead of needing a duplicate row per cohort.
+      return list.some((c) => norm(c) === norm(cohort));
     }
     function recordSatisfies(rec, p) {
       return dimMatch(p.visit, rec.visit, true) && dimMatch(p.period, rec.period, periodActive) &&
         dimMatch(p.timepoint, rec.timepoint, timepointActive) && dimMatch(p.sampleType, rec.sampleType, true);
+    }
+
+    // Optional ordinal visit sequencing: a plan row can carry a numeric "order" (e.g.
+    // Screening=1, WEEK 4=2, WEEK 8=3) so a required sample that's missing only because
+    // the subject hasn't reached that visit yet can be told apart from a genuine gap.
+    // This is deliberately opt-in and backward compatible — a plan with no order values
+    // (the default) behaves exactly as before. It's also deliberately an ordinal proxy,
+    // not real schedule-date timing: it can tell "visit order N hasn't happened for this
+    // subject at all yet" from "subject has already passed visit order N", but it CANNOT
+    // tell "hasn't reached it yet because the study is still ongoing" apart from "dropped
+    // out / stopped before reaching it" — both look identical (no records at or past that
+    // order) under this heuristic. True calendar-date-aware timing (comparing a subject's
+    // own schedule against a data cut-off date) is a separate, larger, still-deferred item.
+    const visitOrderMap = new Map();
+    (plan || []).forEach((p) => {
+      const v = p.visit !== undefined && p.visit !== null ? String(p.visit).trim() : "";
+      const raw = p.order;
+      if (!v || raw === undefined || raw === null || String(raw).trim() === "") return;
+      const num = Number(raw);
+      if (Number.isNaN(num)) return;
+      const key = norm(v);
+      if (!visitOrderMap.has(key)) visitOrderMap.set(key, num);
+    });
+    function orderOfVisit(v) {
+      const key = norm(v || "");
+      return visitOrderMap.has(key) ? visitOrderMap.get(key) : undefined;
     }
 
     const subjectKeys = [...bySubject.keys()];
@@ -916,16 +958,24 @@
       const { subject, cohort, records } = bySubject.get(key);
       const applicable = plan.filter((p) => planAppliesToCohort(p, cohort));
 
+      let maxOrderReached; // undefined = no order-mapped visit seen for this subject at all
+      records.forEach((rec) => {
+        const o = orderOfVisit(rec.visit);
+        if (o !== undefined && (maxOrderReached === undefined || o > maxOrderReached)) maxOrderReached = o;
+      });
+
       applicable.forEach((p) => {
         const required = (p.required || "Y").toUpperCase();
         if (required === "N") return;
         const found = records.some((rec) => recordSatisfies(rec, p));
         if (!found) {
+          const planOrder = (p.order !== undefined && p.order !== null && String(p.order).trim() !== "") ? Number(p.order) : NaN;
+          const notYetDue = !Number.isNaN(planOrder) && maxOrderReached !== undefined && planOrder > maxOrderReached;
           findings.push({
             subject, cohort: cohort || "", visit: p.visit || "(any)",
             period: p.period || "", timepoint: p.timepoint || "", sampleType: p.sampleType || "(any)",
-            severity: required === "Y" ? "ERROR" : required === "W" ? "WARNING" : "INFO",
-            issue: "Expected sample not found",
+            severity: notYetDue ? "INFO" : (required === "Y" ? "ERROR" : required === "W" ? "WARNING" : "INFO"),
+            issue: notYetDue ? "Not yet due" : "Expected sample not found",
           });
         }
       });
@@ -1778,8 +1828,11 @@
   // a given pair of rows belongs to. Subject-level, not record-level: every final
   // record for that subject gets the same fold-in messages, since a sample that
   // was never collected at all has no row of its own to attach the finding to.
+  // Returns { blocking, info }: blocking findings ("Expected sample not found") push a
+  // sample's status to "No"; info findings ("Not yet due" — see the Order column in Step 5)
+  // are shown in the query text but don't on their own turn a clean record into a "No".
   function lookupExpectedFindings(rowA, rowB, rowC) {
-    if (!state.expectedResult || !state.expectedSourceConfigs || !state.expectedSourceConfigs.length) return [];
+    if (!state.expectedResult || !state.expectedSourceConfigs || !state.expectedSourceConfigs.length) return { blocking: [], info: [] };
     const rowsByKey = { A: rowA, B: rowB, C: rowC };
     let subjVal = "";
     for (const cfg of state.expectedSourceConfigs) {
@@ -1789,11 +1842,14 @@
         break;
       }
     }
-    if (!subjVal) return [];
+    if (!subjVal) return { blocking: [], info: [] };
     const subjNorm = P21Recon.normAlnumUpper(subjVal);
-    return state.expectedResult.findings
-      .filter((f) => f.issue === "Expected sample not found" && P21Recon.normAlnumUpper(f.subject) === subjNorm)
-      .map((f) => `Expected sample not found: ${f.visit}${f.timepoint ? "/" + f.timepoint : ""} ${f.sampleType}`);
+    const matches = state.expectedResult.findings.filter((f) => P21Recon.normAlnumUpper(f.subject) === subjNorm);
+    const describe = (f) => `${f.visit}${f.timepoint ? "/" + f.timepoint : ""} ${f.sampleType}`;
+    return {
+      blocking: matches.filter((f) => f.issue === "Expected sample not found").map((f) => `Expected sample not found: ${describe(f)}`),
+      info: matches.filter((f) => f.issue === "Not yet due").map((f) => `Not yet due: ${describe(f)}`),
+    };
   }
 
   // Rebuilds the unified per-sample record list from the cached Stage 1/Stage 2
@@ -1811,7 +1867,7 @@
       const dupe2 = (stage2 && dupeKey) ? stage2.duplicates.some((d) => d.key === dupeKey) : false;
       const expected = lookupExpectedFindings(rowA, rowB, rowC);
       const { status, queryText, mergeFlagText } = P21Recon.computeStatusAndQuery({
-        present, fieldResults, expectedFindings: expected,
+        present, fieldResults, expectedFindings: expected.blocking, infoNotes: expected.info,
         duplicate: dupe1 || dupe2, mergeFlags: flags, notApplicable: !!forceNotApplicable,
       });
       records.push({ rowA, rowB, rowC, fieldResults, status, queryText, mergeFlagText });
@@ -2005,13 +2061,14 @@
   });
 
   function renderPlanTable() {
-    $("planTable").innerHTML = `<tr><th>Cohort/Arm</th><th>Visit</th><th>Period</th><th>Timepoint</th><th>Sample Type</th><th>Required (Y/W/O/N)</th><th></th></tr>` +
+    $("planTable").innerHTML = `<tr><th>Cohort/Arm</th><th>Visit</th><th>Period</th><th>Timepoint</th><th>Sample Type</th><th>Order</th><th>Required (Y/W/O/N)</th><th></th></tr>` +
       state.samplePlan.map((p, i) => `<tr data-idx="${i}">
-        <td><input data-field="cohort" value="${esc(p.cohort)}" placeholder="(any)"></td>
+        <td><input data-field="cohort" value="${esc(p.cohort)}" placeholder="(any, or a comma-separated list)"></td>
         <td><input data-field="visit" value="${esc(p.visit)}"></td>
         <td><input data-field="period" value="${esc(p.period)}" placeholder="(any)"></td>
         <td><input data-field="timepoint" value="${esc(p.timepoint)}" placeholder="(any)"></td>
         <td><input data-field="sampleType" value="${esc(p.sampleType)}"></td>
+        <td><input data-field="order" value="${esc(p.order || "")}" placeholder="(optional)" style="width:70px"></td>
         <td><input data-field="required" value="${esc(p.required)}" style="width:60px"></td>
         <td><button class="btn secondary removePlanRow" style="padding:3px 8px;">✕</button></td>
       </tr>`).join("");
@@ -2031,7 +2088,7 @@
     renderPlanTable();
   });
   $("addPlanRowBtn").addEventListener("click", () => {
-    state.samplePlan.push({ cohort: "", visit: "", period: "", timepoint: "", sampleType: "", required: "Y" });
+    state.samplePlan.push({ cohort: "", visit: "", period: "", timepoint: "", sampleType: "", required: "Y", order: "" });
     renderPlanTable();
   });
 
@@ -2049,6 +2106,7 @@
       fillSelect($("planMapTimepoint"), parsed.headers, guess("TIMEPOINT"));
       fillSelect($("planMapType"), parsed.headers, guess("SAMPLETYPE"));
       fillSelect($("planMapRequired"), parsed.headers, parsed.headers.find((h) => /required/i.test(h)) || "");
+      fillSelect($("planMapOrder"), parsed.headers, parsed.headers.find((h) => /\border\b|sequence/i.test(h)) || "");
       $("planMappingBox").style.display = "block";
       updatePlanDimensionAvailability();
     }).catch((err) => { $("planFileStatus").textContent = "Error: " + err.message; });
@@ -2058,7 +2116,7 @@
     const map = {
       cohort: active.cohort ? $("planMapCohort").value : "", visit: $("planMapVisit").value,
       period: active.period ? $("planMapPeriod").value : "", timepoint: active.timepoint ? $("planMapTimepoint").value : "",
-      sampleType: $("planMapType").value, required: $("planMapRequired").value,
+      sampleType: $("planMapType").value, required: $("planMapRequired").value, order: $("planMapOrder").value,
     };
     if (!map.visit || !map.sampleType) { alert("Visit and Sample Type columns are required to import a plan."); return; }
     state.samplePlan = state.planImport.rows.map((r) => ({
@@ -2068,6 +2126,7 @@
       timepoint: map.timepoint ? String(r[map.timepoint] || "").trim() : "",
       sampleType: String(r[map.sampleType] || "").trim(),
       required: map.required ? String(r[map.required] || "Y").trim() : "Y",
+      order: map.order ? String(r[map.order] || "").trim() : "",
     }));
     renderPlanTable();
     $("planMappingBox").style.display = "none";
