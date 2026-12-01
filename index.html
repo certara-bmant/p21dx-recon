@@ -213,6 +213,7 @@
       <button class="btn secondary" id="backTo3">← Back</button>
       <div style="display:flex; gap:10px;">
         <button class="btn secondary" id="exportReconBtn">Export Findings (CSV)</button>
+        <button class="btn secondary" id="exportP21ReportBtn">Export P21-Style Report (XLSX)</button>
         <button class="btn" id="toStep5Btn">Next: Expected-Sample Check →</button>
       </div>
     </div>
@@ -1023,6 +1024,133 @@
     };
   }
 
+  // ---------- P21-style multi-sheet report (Overview / Rules / Issues / Issue Details / Datasets) ----------
+  // Mirrors the structure of a Pinnacle 21 Enterprise validation report, so a reconciliation
+  // report reads natively to anyone who already works with P21 conformance reports:
+  //   - Rules: a glossary (Rule ID, message, description) — independent of whether a rule
+  //     actually fired, same as P21's own Rules sheet.
+  //   - Issues: one row per (dataset, rule, message) combination that fired, with an
+  //     "affected" count — the aggregated rollup layer.
+  //   - Issue Details: one row per individual occurrence, with the specific record identity
+  //     and values involved — the fully expanded drill-down layer.
+  //   - Datasets: per-dataset issue counts by severity, with a total row.
+  //   - Overview: headline counts for a dashboard-style summary sheet.
+  //
+  // Severity is mapped onto P21's own two-axis vocabulary — Impact (business severity:
+  // Reject/Medium/Low) and Type (validation classification: Error/Warning/Notice) — via a
+  // fixed, documented rule: ERROR -> Reject/Error, WARNING -> Medium/Warning, INFO ->
+  // Low/Notice. This is an editorial mapping introduced specifically for this report, not a
+  // pre-existing severity axis in the underlying engine (missing/mismatch/duplicate have
+  // never carried a graded severity before now) — see README for the reasoning. "High" is
+  // never used, since the engine only has three severity levels to map from, not four.
+  const RECON_RULES = [
+    { id: "RX0001", message: "Missing from a source", description: "A sample record was found in at least one checked source but not in another, with no counterpart on that side to compare against." },
+    { id: "RX0002", message: "Field value mismatch", description: "A cross-checked field (e.g. sex, date of birth, collection date/time) disagrees between the two sides of a merge for an otherwise-matched sample." },
+    { id: "RX0003", message: "Duplicate key", description: "The same key value (accession number, or composite key) was used for more than one record on at least one side of a merge." },
+    { id: "RX0004", message: "Expected sample not found", description: "A sample required by the sample plan for this subject's cohort/visit/timepoint was not found in any checked source." },
+    { id: "RX0005", message: "Sample not yet due", description: "A required sample is absent, but the subject has not yet reached that visit's position in the plan's optional visit-order sequence. An ordinal approximation, not calendar-date-aware — see README's known limitations." },
+    { id: "RX0006", message: "Unexpected sample (not in plan)", description: "A sample record exists for a subject/visit/sample-type combination that is not represented in the sample plan at all." },
+  ];
+
+  function impactTypeFor(severity) {
+    if (severity === "ERROR") return { impact: "Reject", type: "Error" };
+    if (severity === "WARNING") return { impact: "Medium", type: "Warning" };
+    return { impact: "Low", type: "Notice" };
+  }
+
+  // finalRecords: the unified per-sample records (as pushed by index.html's recomputeFinalRecords),
+  //   each expected to carry { identity, status, present, fieldResults, duplicate }. A record
+  //   whose overall status is "Not applicable" (confirmed not-done) is deliberately skipped —
+  //   its raw present/duplicate flags may still look like problems, but it isn't one.
+  // expectedFindings: the raw findings array from expectedSampleCheck (not the per-record
+  //   fold-in), so a subject-level gap that has no row of its own in finalRecords is still
+  //   represented exactly once, not duplicated across every other record that subject touches.
+  function buildP21StyleReport(opts) {
+    const { finalRecords = [], expectedFindings = [], sourceLabels = {}, generatedAt, analystName = "" } = opts || {};
+    const details = [];
+
+    finalRecords.forEach((rec) => {
+      if (rec.status === "Not applicable") return;
+      (rec.present || []).forEach((p) => {
+        if (!p.present) {
+          details.push({ dataset: p.label, record: rec.identity || "", variables: "", values: "", ruleId: "RX0001", message: "Missing from a source", severity: "ERROR" });
+        }
+      });
+      (rec.fieldResults || []).forEach((f) => {
+        if (f.status === "mismatch") {
+          details.push({ dataset: "Field mapping", record: rec.identity || "", variables: f.label || "", values: "", ruleId: "RX0002", message: `${f.label} mismatch`, severity: "WARNING" });
+        }
+      });
+      if (rec.duplicate) {
+        details.push({ dataset: "Merge key", record: rec.identity || "", variables: "", values: "", ruleId: "RX0003", message: "Duplicate key", severity: "WARNING" });
+      }
+    });
+
+    (expectedFindings || []).forEach((f) => {
+      const ruleId = f.issue === "Expected sample not found" ? "RX0004"
+        : f.issue === "Not yet due" ? "RX0005"
+        : f.issue === "Unexpected — not in sample plan" ? "RX0006"
+        : null;
+      if (!ruleId) return;
+      details.push({
+        dataset: "Expected Sample Plan", record: f.subject || "",
+        variables: "Cohort, Visit, Period, Timepoint, Sample Type",
+        values: [f.cohort, f.visit, f.period, f.timepoint, f.sampleType].filter(Boolean).join(", "),
+        ruleId, message: f.issue, severity: f.severity,
+      });
+    });
+
+    details.forEach((d) => { const it = impactTypeFor(d.severity); d.impact = it.impact; d.type = it.type; });
+
+    // ---- Issues: aggregated by (dataset, rule, message), with an Affected count ----
+    const issueMap = new Map();
+    details.forEach((d) => {
+      const key = [d.dataset, d.ruleId, d.message].join("||");
+      if (!issueMap.has(key)) issueMap.set(key, { dataset: d.dataset, ruleId: d.ruleId, message: d.message, impact: d.impact, type: d.type, affected: 0 });
+      issueMap.get(key).affected += 1;
+    });
+    const issues = [...issueMap.values()].sort((a, b) => a.ruleId.localeCompare(b.ruleId) || a.dataset.localeCompare(b.dataset));
+
+    // ---- Datasets: per-dataset issue counts by severity, plus a total row ----
+    const datasetMap = new Map();
+    details.forEach((d) => {
+      if (!datasetMap.has(d.dataset)) datasetMap.set(d.dataset, { dataset: d.dataset, total: 0, reject: 0, medium: 0, low: 0 });
+      const entry = datasetMap.get(d.dataset);
+      entry.total += 1;
+      if (d.impact === "Reject") entry.reject += 1;
+      else if (d.impact === "Medium") entry.medium += 1;
+      else entry.low += 1;
+    });
+    const datasets = [...datasetMap.values()];
+    const datasetTotals = datasets.reduce((acc, d) => ({
+      total: acc.total + d.total, reject: acc.reject + d.reject, medium: acc.medium + d.medium, low: acc.low + d.low,
+    }), { total: 0, reject: 0, medium: 0, low: 0 });
+
+    // ---- Overview: headline counts for a dashboard-style summary ----
+    const byImpact = { Reject: 0, Medium: 0, Low: 0 };
+    const byType = { Error: 0, Warning: 0, Notice: 0 };
+    details.forEach((d) => { byImpact[d.impact] = (byImpact[d.impact] || 0) + 1; byType[d.type] = (byType[d.type] || 0) + 1; });
+    const statusCounts = { Yes: 0, No: 0, "Not applicable": 0 };
+    finalRecords.forEach((r) => { statusCounts[r.status] = (statusCounts[r.status] || 0) + 1; });
+
+    return {
+      overview: {
+        generatedAt: generatedAt || new Date().toISOString(),
+        analystName: analystName || "",
+        sources: sourceLabels,
+        totalSamples: finalRecords.length,
+        statusCounts,
+        totalIssues: details.length,
+        byImpact, byType,
+      },
+      rules: RECON_RULES,
+      issues,
+      issueDetails: details,
+      datasets,
+      datasetTotals,
+    };
+  }
+
   const P21Recon = {
     normTrimUpper, normAlnumUpper, normAlnumUpperNoLeadingZeros,
     categoryForHeader, profileColumn, profileFile, computeOverlap,
@@ -1030,6 +1158,7 @@
     parseCalendarDate, calendarDateToEpochDay, containsMatch,
     parseDateTime, parseTimeOfDay, dateTimeToEpochMinutes,
     keyHealthCheck, flattenStageResult, computeStatusAndQuery,
+    buildP21StyleReport,
   };
 
   if (typeof module !== "undefined" && module.exports) module.exports = P21Recon;
@@ -1874,6 +2003,21 @@
     };
   }
 
+  // Best-effort human-readable identity for a final record, for display in reports that
+  // list individual occurrences (the P21-style Issue Details sheet) — prefers the primary
+  // key's resolved value, then the first fallback-key component, else a placeholder.
+  function computeRecordIdentity(rowA, rowB) {
+    const pk = state.primaryKey;
+    if (pk && pk.colA && rowA && rowA[pk.colA] !== undefined && rowA[pk.colA] !== "") return String(rowA[pk.colA]);
+    if (pk && pk.colB && rowB && rowB[pk.colB] !== undefined && rowB[pk.colB] !== "") return String(rowB[pk.colB]);
+    const fb = (state.fallbackKey.components || [])[0];
+    if (fb) {
+      if (rowA && fb.colA && rowA[fb.colA] !== undefined && rowA[fb.colA] !== "") return String(rowA[fb.colA]);
+      if (rowB && fb.colB && rowB[fb.colB] !== undefined && rowB[fb.colB] !== "") return String(rowB[fb.colB]);
+    }
+    return "(unmatched)";
+  }
+
   // Rebuilds the unified per-sample record list from the cached Stage 1/Stage 2
   // results — cheap, so it can be re-run after Step 5 without re-merging.
   function recomputeFinalRecords() {
@@ -1892,7 +2036,10 @@
         present, fieldResults, expectedFindings: expected.blocking, infoNotes: expected.info,
         duplicate: dupe1 || dupe2, mergeFlags: flags, notApplicable: !!forceNotApplicable,
       });
-      records.push({ rowA, rowB, rowC, fieldResults, status, queryText, mergeFlagText });
+      records.push({
+        rowA, rowB, rowC, fieldResults, status, queryText, mergeFlagText,
+        present, duplicate: dupe1 || dupe2, identity: computeRecordIdentity(rowA, rowB),
+      });
     }
 
     if (!stage2) {
@@ -1989,6 +2136,76 @@
     });
 
     downloadCsv("p21_reconciliation_findings.csv", lines);
+  });
+
+  // Builds a multi-sheet workbook mirroring a Pinnacle 21 Enterprise validation report's own
+  // structure (Overview / Rules / Issues / Issue Details / Datasets) from P21Recon.
+  // buildP21StyleReport's pure data model — see core.js for the Rule ID catalog and the
+  // Impact/Type severity mapping. SheetJS (already loaded for the .xlsx upload path) does the
+  // actual file writing; this handler only shapes the data into sheet rows.
+  $("exportP21ReportBtn").addEventListener("click", () => {
+    if (!state.finalRecords || !state.finalRecords.length) {
+      alert("Run a reconciliation first (Step 2 → 4) before exporting a report.");
+      return;
+    }
+    const report = P21Recon.buildP21StyleReport({
+      finalRecords: state.finalRecords,
+      expectedFindings: state.expectedResult ? state.expectedResult.findings : [],
+      sourceLabels: { A: state.fileA.label, B: state.fileB.label, C: state.fileC ? state.fileC.label : "" },
+      generatedAt: new Date().toISOString(),
+      analystName: state.analystName || "",
+    });
+    const ov = report.overview;
+
+    const overviewRows = [
+      ["P21-Style Reconciliation Report"],
+      [],
+      ["Sources", [ov.sources.A, ov.sources.B, ov.sources.C].filter(Boolean).join(" | ")],
+      ["Generated", ov.generatedAt],
+      ["Analyst / run by", ov.analystName],
+      ["Expected-sample check", state.expectedResult ? "Run" : "Not yet run — Expected-sample findings (RX0004-RX0006) will be absent until Step 5 is run"],
+      [],
+      ["Total samples checked", ov.totalSamples],
+      ["Status: Yes", ov.statusCounts.Yes || 0],
+      ["Status: No", ov.statusCounts.No || 0],
+      ["Status: Not applicable", ov.statusCounts["Not applicable"] || 0],
+      [],
+      ["Total issues", ov.totalIssues],
+      ["Issues by Impact"],
+      ["Reject", ov.byImpact.Reject || 0],
+      ["Medium", ov.byImpact.Medium || 0],
+      ["Low", ov.byImpact.Low || 0],
+      [],
+      ["Issues by Type"],
+      ["Error", ov.byType.Error || 0],
+      ["Warning", ov.byType.Warning || 0],
+      ["Notice", ov.byType.Notice || 0],
+      [],
+      ["Impact/Type mapping (editorial, fixed — see README)", "ERROR → Reject/Error, WARNING → Medium/Warning, INFO → Low/Notice"],
+    ];
+
+    const rulesRows = [["Rule ID", "Message", "Description"]].concat(
+      report.rules.map((r) => [r.id, r.message, r.description])
+    );
+    const issuesRows = [["Dataset", "Rule ID", "Message", "Impact", "Type", "Affected"]].concat(
+      report.issues.map((i) => [i.dataset, i.ruleId, i.message, i.impact, i.type, i.affected])
+    );
+    const issueDetailsRows = [["Dataset", "Record", "Variables", "Values", "Rule ID", "Message", "Impact", "Type"]].concat(
+      report.issueDetails.map((d) => [d.dataset, d.record, d.variables, d.values, d.ruleId, d.message, d.impact, d.type])
+    );
+    const datasetsRows = [["Dataset", "Total", "Reject", "Medium", "Low"]].concat(
+      report.datasets.map((d) => [d.dataset, d.total, d.reject, d.medium, d.low])
+    ).concat([["Total", report.datasetTotals.total, report.datasetTotals.reject, report.datasetTotals.medium, report.datasetTotals.low]]);
+
+    const wb = XLSX.utils.book_new();
+    XLSX.utils.book_append_sheet(wb, XLSX.utils.aoa_to_sheet(overviewRows), "Overview");
+    XLSX.utils.book_append_sheet(wb, XLSX.utils.aoa_to_sheet(issuesRows), "Issues");
+    XLSX.utils.book_append_sheet(wb, XLSX.utils.aoa_to_sheet(issueDetailsRows), "Issue Details");
+    XLSX.utils.book_append_sheet(wb, XLSX.utils.aoa_to_sheet(datasetsRows), "Datasets");
+    XLSX.utils.book_append_sheet(wb, XLSX.utils.aoa_to_sheet(rulesRows), "Rules");
+
+    const stamp = new Date().toISOString().slice(0, 10);
+    XLSX.writeFile(wb, `p21_style_reconciliation_report_${stamp}.xlsx`);
   });
 
   $("backTo3").addEventListener("click", () => goToStep(3));

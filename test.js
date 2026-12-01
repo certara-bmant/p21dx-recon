@@ -512,4 +512,72 @@ assert.strictEqual(cfgExpected.subjectCount, expected.subjectCount, "config.exam
 assert.strictEqual(cfgExpected.findings.length, expected.findings.length, "config.example.json's expected-sample check must reproduce the same 3 findings as the hand-written test configuration above");
 console.log("[PASS] config.example.json, run through the real engine with no UI involved, exactly reproduces the demo dataset's known-correct reconciliation and expected-sample results.");
 
+// ==================== P21-style report (buildP21StyleReport) ====================
+
+// ---- 17. buildP21StyleReport: Rules glossary is always present, independent of what fired ----
+const emptyReport = P21Recon.buildP21StyleReport({ finalRecords: [], expectedFindings: [], sourceLabels: { A: "A", B: "B", C: "" } });
+assert.strictEqual(emptyReport.rules.length, 6, "the Rules glossary should list all 6 catalog rules (RX0001-RX0006) even when nothing fired");
+assert.deepStrictEqual(emptyReport.rules.map((r) => r.id), ["RX0001", "RX0002", "RX0003", "RX0004", "RX0005", "RX0006"]);
+assert.strictEqual(emptyReport.issues.length, 0);
+assert.strictEqual(emptyReport.issueDetails.length, 0);
+assert.strictEqual(emptyReport.overview.totalIssues, 0);
+console.log("[PASS] buildP21StyleReport's Rules glossary is a fixed catalog, present even with zero findings.");
+
+// ---- 18. buildP21StyleReport: one occurrence per actual problem, correctly typed and mapped ----
+const p21FinalRecords = [
+  { identity: "PK100001", status: "Yes", present: [{ label: "Manifest", present: true }, { label: "Lab", present: true }], fieldResults: [{ label: "Sex", status: "match" }], duplicate: false },
+  { identity: "PK100002", status: "No", present: [{ label: "Manifest", present: true }, { label: "Lab", present: false }], fieldResults: [], duplicate: false },
+  { identity: "PK100003", status: "No", present: [{ label: "Manifest", present: true }, { label: "Lab", present: true }], fieldResults: [{ label: "DOB", status: "mismatch" }], duplicate: false },
+  { identity: "PK100004", status: "No", present: [{ label: "Manifest", present: true }, { label: "Lab", present: true }], fieldResults: [], duplicate: true },
+  // Confirmed not-applicable (e.g. EDC "not done"): present flags still look like gaps, but
+  // this must NOT generate any RX0001/RX0002/RX0003 occurrence — it isn't a problem.
+  { identity: "PK100005", status: "Not applicable", present: [{ label: "Manifest", present: false }, { label: "Lab", present: false }], fieldResults: [], duplicate: false },
+];
+const p21ExpectedFindings = [
+  { subject: "07-003", cohort: "Cohort A", visit: "WEEK 8", period: "", timepoint: "", sampleType: "PK Trough", severity: "ERROR", issue: "Expected sample not found" },
+  { subject: "07-009", cohort: "Cohort A", visit: "WEEK 8", period: "", timepoint: "", sampleType: "PK Trough", severity: "INFO", issue: "Not yet due" },
+  { subject: "07-002", cohort: "", visit: "WEEK 4", period: "", timepoint: "0H", sampleType: "PK Trough", severity: "INFO", issue: "Unexpected — not in sample plan" },
+];
+const p21Report = P21Recon.buildP21StyleReport({
+  finalRecords: p21FinalRecords, expectedFindings: p21ExpectedFindings,
+  sourceLabels: { A: "Sample Manifest", B: "Lab / Vendor Data", C: "" },
+  generatedAt: "2026-12-01T00:00:00.000Z", analystName: "Test Analyst",
+});
+
+assert.strictEqual(p21Report.overview.totalSamples, 5);
+assert.deepStrictEqual(p21Report.overview.statusCounts, { Yes: 1, No: 3, "Not applicable": 1 });
+assert.strictEqual(p21Report.issueDetails.length, 6, "5 real occurrences (missing/mismatch/duplicate) + 3 expected-sample findings minus zero from the Not-applicable record = 6");
+assert.ok(!p21Report.issueDetails.some((d) => d.record === "PK100005"), "the confirmed not-applicable record must not appear in Issue Details at all");
+
+const missingDetail = p21Report.issueDetails.find((d) => d.ruleId === "RX0001");
+assert.strictEqual(missingDetail.dataset, "Lab", "RX0001's dataset should name the specific source the record is missing from");
+assert.strictEqual(missingDetail.impact, "Reject");
+assert.strictEqual(missingDetail.type, "Error");
+
+const mismatchDetail = p21Report.issueDetails.find((d) => d.ruleId === "RX0002");
+assert.strictEqual(mismatchDetail.message, "DOB mismatch");
+assert.deepStrictEqual([mismatchDetail.impact, mismatchDetail.type], ["Medium", "Warning"]);
+
+const dupDetail = p21Report.issueDetails.find((d) => d.ruleId === "RX0003");
+assert.deepStrictEqual([dupDetail.impact, dupDetail.type], ["Medium", "Warning"]);
+
+const notYetDueDetail = p21Report.issueDetails.find((d) => d.ruleId === "RX0005");
+assert.deepStrictEqual([notYetDueDetail.impact, notYetDueDetail.type], ["Low", "Notice"], "an INFO-severity finding (e.g. 'Not yet due') must map to Low/Notice, never Reject/Error");
+
+console.log("[PASS] buildP21StyleReport correctly derives one Issue Details occurrence per real problem, skips confirmed not-applicable records entirely, and maps severity to Impact/Type as documented.");
+
+// ---- 19. buildP21StyleReport: Issues rollup aggregates by (dataset, rule, message) with an Affected count ----
+const p21TwoDuplicates = [
+  { identity: "PK200001", status: "No", present: [{ label: "A", present: true }, { label: "B", present: true }], fieldResults: [], duplicate: true },
+  { identity: "PK200002", status: "No", present: [{ label: "A", present: true }, { label: "B", present: true }], fieldResults: [], duplicate: true },
+];
+const rollupReport = P21Recon.buildP21StyleReport({ finalRecords: p21TwoDuplicates, expectedFindings: [], sourceLabels: { A: "A", B: "B", C: "" } });
+assert.strictEqual(rollupReport.issueDetails.length, 2, "two separate duplicate-key occurrences");
+assert.strictEqual(rollupReport.issues.length, 1, "both occurrences are the same (dataset, rule, message) combination, so they roll up into one Issues row");
+assert.strictEqual(rollupReport.issues[0].affected, 2, "the rolled-up row's Affected count must equal the number of underlying occurrences");
+const dsEntry = rollupReport.datasets.find((d) => d.dataset === "Merge key");
+assert.strictEqual(dsEntry.total, 2);
+assert.strictEqual(rollupReport.datasetTotals.total, 2);
+console.log("[PASS] The Issues sheet aggregates by (dataset, rule, message) with a correct Affected count; the Datasets sheet rolls up the same occurrences per source/dataset, with a matching grand total.");
+
 console.log("\nALL TESTS PASSED");

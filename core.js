@@ -751,6 +751,133 @@
     };
   }
 
+  // ---------- P21-style multi-sheet report (Overview / Rules / Issues / Issue Details / Datasets) ----------
+  // Mirrors the structure of a Pinnacle 21 Enterprise validation report, so a reconciliation
+  // report reads natively to anyone who already works with P21 conformance reports:
+  //   - Rules: a glossary (Rule ID, message, description) — independent of whether a rule
+  //     actually fired, same as P21's own Rules sheet.
+  //   - Issues: one row per (dataset, rule, message) combination that fired, with an
+  //     "affected" count — the aggregated rollup layer.
+  //   - Issue Details: one row per individual occurrence, with the specific record identity
+  //     and values involved — the fully expanded drill-down layer.
+  //   - Datasets: per-dataset issue counts by severity, with a total row.
+  //   - Overview: headline counts for a dashboard-style summary sheet.
+  //
+  // Severity is mapped onto P21's own two-axis vocabulary — Impact (business severity:
+  // Reject/Medium/Low) and Type (validation classification: Error/Warning/Notice) — via a
+  // fixed, documented rule: ERROR -> Reject/Error, WARNING -> Medium/Warning, INFO ->
+  // Low/Notice. This is an editorial mapping introduced specifically for this report, not a
+  // pre-existing severity axis in the underlying engine (missing/mismatch/duplicate have
+  // never carried a graded severity before now) — see README for the reasoning. "High" is
+  // never used, since the engine only has three severity levels to map from, not four.
+  const RECON_RULES = [
+    { id: "RX0001", message: "Missing from a source", description: "A sample record was found in at least one checked source but not in another, with no counterpart on that side to compare against." },
+    { id: "RX0002", message: "Field value mismatch", description: "A cross-checked field (e.g. sex, date of birth, collection date/time) disagrees between the two sides of a merge for an otherwise-matched sample." },
+    { id: "RX0003", message: "Duplicate key", description: "The same key value (accession number, or composite key) was used for more than one record on at least one side of a merge." },
+    { id: "RX0004", message: "Expected sample not found", description: "A sample required by the sample plan for this subject's cohort/visit/timepoint was not found in any checked source." },
+    { id: "RX0005", message: "Sample not yet due", description: "A required sample is absent, but the subject has not yet reached that visit's position in the plan's optional visit-order sequence. An ordinal approximation, not calendar-date-aware — see README's known limitations." },
+    { id: "RX0006", message: "Unexpected sample (not in plan)", description: "A sample record exists for a subject/visit/sample-type combination that is not represented in the sample plan at all." },
+  ];
+
+  function impactTypeFor(severity) {
+    if (severity === "ERROR") return { impact: "Reject", type: "Error" };
+    if (severity === "WARNING") return { impact: "Medium", type: "Warning" };
+    return { impact: "Low", type: "Notice" };
+  }
+
+  // finalRecords: the unified per-sample records (as pushed by index.html's recomputeFinalRecords),
+  //   each expected to carry { identity, status, present, fieldResults, duplicate }. A record
+  //   whose overall status is "Not applicable" (confirmed not-done) is deliberately skipped —
+  //   its raw present/duplicate flags may still look like problems, but it isn't one.
+  // expectedFindings: the raw findings array from expectedSampleCheck (not the per-record
+  //   fold-in), so a subject-level gap that has no row of its own in finalRecords is still
+  //   represented exactly once, not duplicated across every other record that subject touches.
+  function buildP21StyleReport(opts) {
+    const { finalRecords = [], expectedFindings = [], sourceLabels = {}, generatedAt, analystName = "" } = opts || {};
+    const details = [];
+
+    finalRecords.forEach((rec) => {
+      if (rec.status === "Not applicable") return;
+      (rec.present || []).forEach((p) => {
+        if (!p.present) {
+          details.push({ dataset: p.label, record: rec.identity || "", variables: "", values: "", ruleId: "RX0001", message: "Missing from a source", severity: "ERROR" });
+        }
+      });
+      (rec.fieldResults || []).forEach((f) => {
+        if (f.status === "mismatch") {
+          details.push({ dataset: "Field mapping", record: rec.identity || "", variables: f.label || "", values: "", ruleId: "RX0002", message: `${f.label} mismatch`, severity: "WARNING" });
+        }
+      });
+      if (rec.duplicate) {
+        details.push({ dataset: "Merge key", record: rec.identity || "", variables: "", values: "", ruleId: "RX0003", message: "Duplicate key", severity: "WARNING" });
+      }
+    });
+
+    (expectedFindings || []).forEach((f) => {
+      const ruleId = f.issue === "Expected sample not found" ? "RX0004"
+        : f.issue === "Not yet due" ? "RX0005"
+        : f.issue === "Unexpected — not in sample plan" ? "RX0006"
+        : null;
+      if (!ruleId) return;
+      details.push({
+        dataset: "Expected Sample Plan", record: f.subject || "",
+        variables: "Cohort, Visit, Period, Timepoint, Sample Type",
+        values: [f.cohort, f.visit, f.period, f.timepoint, f.sampleType].filter(Boolean).join(", "),
+        ruleId, message: f.issue, severity: f.severity,
+      });
+    });
+
+    details.forEach((d) => { const it = impactTypeFor(d.severity); d.impact = it.impact; d.type = it.type; });
+
+    // ---- Issues: aggregated by (dataset, rule, message), with an Affected count ----
+    const issueMap = new Map();
+    details.forEach((d) => {
+      const key = [d.dataset, d.ruleId, d.message].join("||");
+      if (!issueMap.has(key)) issueMap.set(key, { dataset: d.dataset, ruleId: d.ruleId, message: d.message, impact: d.impact, type: d.type, affected: 0 });
+      issueMap.get(key).affected += 1;
+    });
+    const issues = [...issueMap.values()].sort((a, b) => a.ruleId.localeCompare(b.ruleId) || a.dataset.localeCompare(b.dataset));
+
+    // ---- Datasets: per-dataset issue counts by severity, plus a total row ----
+    const datasetMap = new Map();
+    details.forEach((d) => {
+      if (!datasetMap.has(d.dataset)) datasetMap.set(d.dataset, { dataset: d.dataset, total: 0, reject: 0, medium: 0, low: 0 });
+      const entry = datasetMap.get(d.dataset);
+      entry.total += 1;
+      if (d.impact === "Reject") entry.reject += 1;
+      else if (d.impact === "Medium") entry.medium += 1;
+      else entry.low += 1;
+    });
+    const datasets = [...datasetMap.values()];
+    const datasetTotals = datasets.reduce((acc, d) => ({
+      total: acc.total + d.total, reject: acc.reject + d.reject, medium: acc.medium + d.medium, low: acc.low + d.low,
+    }), { total: 0, reject: 0, medium: 0, low: 0 });
+
+    // ---- Overview: headline counts for a dashboard-style summary ----
+    const byImpact = { Reject: 0, Medium: 0, Low: 0 };
+    const byType = { Error: 0, Warning: 0, Notice: 0 };
+    details.forEach((d) => { byImpact[d.impact] = (byImpact[d.impact] || 0) + 1; byType[d.type] = (byType[d.type] || 0) + 1; });
+    const statusCounts = { Yes: 0, No: 0, "Not applicable": 0 };
+    finalRecords.forEach((r) => { statusCounts[r.status] = (statusCounts[r.status] || 0) + 1; });
+
+    return {
+      overview: {
+        generatedAt: generatedAt || new Date().toISOString(),
+        analystName: analystName || "",
+        sources: sourceLabels,
+        totalSamples: finalRecords.length,
+        statusCounts,
+        totalIssues: details.length,
+        byImpact, byType,
+      },
+      rules: RECON_RULES,
+      issues,
+      issueDetails: details,
+      datasets,
+      datasetTotals,
+    };
+  }
+
   const P21Recon = {
     normTrimUpper, normAlnumUpper, normAlnumUpperNoLeadingZeros,
     categoryForHeader, profileColumn, profileFile, computeOverlap,
@@ -758,6 +885,7 @@
     parseCalendarDate, calendarDateToEpochDay, containsMatch,
     parseDateTime, parseTimeOfDay, dateTimeToEpochMinutes,
     keyHealthCheck, flattenStageResult, computeStatusAndQuery,
+    buildP21StyleReport,
   };
 
   if (typeof module !== "undefined" && module.exports) module.exports = P21Recon;

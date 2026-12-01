@@ -87,6 +87,24 @@ Step 5's "check presence in" used to be a single source dropdown — confirming 
 
 Turning a dimension (Cohort/Period/Timepoint) off — either by unchecking the only source that mapped it, or never mapping it at all — now correctly greys out that column in the sample plan table and the plan-import mapping, and the engine treats every plan value for that dimension as a wildcard rather than comparing it against an unconditionally-blank actual value. This fixes a real bug: previously, a plan with (say) period values set, checked against a source that didn't map a period column, would silently fail *every* subject's *every* plan row that used period, because the actual value was always blank while the plan's wasn't. Switching a dimension back on (mapping a real column to it) immediately re-enables genuine comparison for it again.
 
+## P21-style multi-sheet report
+
+Step 4 has a second export option — **Export P21-Style Report (XLSX)** — alongside the existing CSV export. It restructures the same underlying findings (plus Step 5's expected-sample findings, if that's been run) into the same shape as a Pinnacle 21 Enterprise validation report, specifically so this would read natively to anyone who already works with P21 conformance reports — relevant since this functionality may eventually live inside the P21 ecosystem itself. Built from a real example report reviewed for this purpose.
+
+Five sheets, the same drill-down structure P21 itself uses:
+
+- **Rules** — a fixed glossary (`RX0001`–`RX0006`), independent of whether a rule fired: `RX0001` Missing from a source, `RX0002` Field value mismatch, `RX0003` Duplicate key, `RX0004` Expected sample not found, `RX0005` Sample not yet due, `RX0006` Unexpected sample (not in plan).
+- **Issues** — the aggregated rollup: one row per (dataset, rule, message) combination that actually fired, with an **Affected** count, mirroring P21's own Issues sheet.
+- **Issue Details** — the fully expanded drill-down: one row per individual occurrence, with the record's identity (the resolved primary/fallback key value) and the specific variables/values involved.
+- **Datasets** — per-dataset issue counts by severity, with a total row.
+- **Overview** — headline counts: total samples, status breakdown, total issues, and breakdowns by Impact and Type.
+
+Severity is mapped onto P21's own two-axis vocabulary — **Impact** (business severity: Reject/Medium/Low) and **Type** (validation classification: Error/Warning/Notice) — via a fixed rule: `ERROR → Reject/Error`, `WARNING → Medium/Warning`, `INFO → Low/Notice`. This is an editorial mapping introduced specifically for this report, not a pre-existing severity axis in the underlying engine — missing-in-source, field mismatches, and duplicate keys have never carried a graded severity before now (only Step 5's expected-sample findings already had one, via the plan's Required Y/W/O column). "High" is never used, since the engine only has three severity levels to map from the four P21 uses. "Reject" here means "this reconciliation can't be confirmed clean until resolved" — it does not mean, and should not be read as, an actual CDISC/regulatory submission rejection the way it does in a real P21 validation report.
+
+A confirmed **Not applicable** record (the EDC "not done" case) is deliberately excluded from every sheet in this report — its raw presence flags would otherwise look exactly like a missing-sample problem, but it isn't one, so it generates zero occurrences, same as it already shows as settled rather than flagged in Step 4's own table. A genuinely expected-but-unconfirmed gap (Step 5's "Expected sample not found") is NOT cross-checked against the EDC not-done flag in this report, the same limitation Step 5's own CSV export already has — see "Known limitations."
+
+`core.js`'s `buildP21StyleReport()` produces the plain data (no DOM, no file I/O — unit-tested in `test.js`); `index.html`'s export handler shapes that data into sheets and writes the file using the same SheetJS library already loaded for reading `.xlsx` uploads.
+
 ## Files
 
 | File | Purpose |
@@ -197,6 +215,8 @@ Deliberately still not covered, per the assessment's own findings (grouped by th
 - **Multi-source subject matching is cosmetic-formatting-tolerant only, not identifier-scheme-aware** — "S1" and "s-1" are correctly recognized as the same subject across sources, but a genuine identifier-scheme difference (e.g. one source using a site-prefixed ID the other doesn't) isn't resolved, the same limitation the merge keys themselves already have.
 - **No alias suggestions** — the value-alias table for cross-vendor qualifier terminology is entirely manual, by design (see "Cohorts, visit qualifiers, and cross-vendor terminology" above).
 - **Plan import requires Visit and Sample Type at minimum.**
+- **The P21-style report's Impact/Type mapping is fixed, not configurable** — every ERROR-severity occurrence is "Reject," every WARNING is "Medium," every INFO is "Low," with no way to assign a study-specific severity to an individual rule the way a real P21 ruleset can. "High" is never used (only three severity levels exist to map from).
+- **The P21-style report's `RX0004` (Expected sample not found) isn't cross-checked against the EDC "not done" flag** — a subject whose gap is confirmed intentional via Step 2's Merge 2 "not done" signal can still appear as a flagged `RX0004` occurrence in this report, the same limitation Step 5's own CSV export already has (see "Expected-sample check" above). Only a record that already has a row in Step 4's unified table benefits from the not-done softening.
 
 ## Suggested next steps
 
