@@ -580,4 +580,63 @@ assert.strictEqual(dsEntry.total, 2);
 assert.strictEqual(rollupReport.datasetTotals.total, 2);
 console.log("[PASS] The Issues sheet aggregates by (dataset, rule, message) with a correct Affected count; the Datasets sheet rolls up the same occurrences per source/dataset, with a matching grand total.");
 
+// ==================== Configuration workbook (buildConfigWorkbookSheets / parseConfigWorkbookSheets) ====================
+// These are pure array-of-arrays transforms — the same shape a sheet-writing/reading library
+// hands back — so they're tested directly, without the real xlsx npm package (this project
+// stays framework-free; the real SheetJS round trip was verified manually, as a one-time,
+// uncommitted check, the same way buildP21StyleReport's xlsx output was).
+
+// ---- 20. Round trip: config.example.json -> sheets -> config reproduces the same configuration ----
+const roundTripInput = { ...exampleConfig, generatedAt: "2026-12-01T00:00:00.000Z" };
+const roundTripSheets = P21Recon.buildConfigWorkbookSheets(roundTripInput).sheets;
+const roundTripOutput = P21Recon.parseConfigWorkbookSheets(roundTripSheets);
+assert.deepStrictEqual(roundTripOutput, roundTripInput, "config.example.json, converted to the tabular workbook shape and back, must reproduce the exact same configuration object");
+console.log("[PASS] buildConfigWorkbookSheets/parseConfigWorkbookSheets round-trip config.example.json losslessly.");
+
+// ---- 21. Sheet shape: fixed sheet order/names, and a human can tell Stage 1 from Stage 2 rows ----
+const { order: cfgSheetOrder, sheets: cfgSheets } = P21Recon.buildConfigWorkbookSheets(roundTripInput);
+assert.deepStrictEqual(cfgSheetOrder, ["Overview", "Merge Keys", "Field Mappings", "Expected Sample Sources", "Sample Plan", "Value Aliases"]);
+const mergeKeysBody = cfgSheets["Merge Keys"].slice(1);
+assert.ok(mergeKeysBody.some((r) => r[0] === "1" && r[1] === "Primary"), "Merge Keys must carry a Stage 1 Primary row");
+assert.ok(mergeKeysBody.some((r) => r[0] === "2" && r[1] === "Primary"), "Merge Keys must carry Stage 2 Primary rows (config.example.json uses a composite Merge 2 primary key)");
+assert.strictEqual(cfgSheets["Sample Plan"].slice(1).length, exampleConfig.expectedSample.samplePlan.length, "one Sample Plan sheet row per plan row, no more, no less");
+console.log("[PASS] buildConfigWorkbookSheets produces a fixed, documented sheet order and keeps Stage 1 vs Stage 2 key rows distinguishable.");
+
+// ---- 22. Blank-cell and boolean parsing: a hand-edited sheet with blanks/case-insensitive
+// Y/N must parse the same defaults applyImportedConfig already relies on for JSON, and the
+// no-Stage-2 case (blank "Has Stage 2 merge?") must come back as merge2: null, not an object ----
+const handEditedSheets = {
+  "Overview": [
+    ["Setting", "Value"],
+    ["Schema version", 1],
+    ["Source A label", "Manifest"],
+    ["Source B label", ""],
+    ["Has Stage 2 merge (Source C)?", ""], // blank -> no Stage 2
+  ],
+  "Merge Keys": [
+    ["Stage", "Role", "Label", "Column (Left)", "Column (Right)", "Normalization"],
+    ["1", "Primary", "Primary Key", "AccessionNo", "AccessionNumber", "alnum-upper"],
+  ],
+  "Field Mappings": [
+    ["Stage", "Include", "Label", "Column (Left)", "Column (Right)", "Type", "Tolerance (days, or minutes for Time)"],
+    ["1", "", "Sex", "SubjectSex", "Sex", "exact", 0],   // blank Include -> defaults true
+    ["1", "n", "DOB", "SubjectDOB", "DOB", "date", 0],   // lowercase "n" -> false
+  ],
+  "Expected Sample Sources": [
+    ["Source", "Enabled", "Subject Column", "Visit Column", "Sample Type Column", "Cohort Column", "Period Column", "Timepoint Column"],
+    ["A", "yes", "SiteSubjNo", "VisitLabel", "SpecimenType", "", "", ""], // "yes" -> true
+    ["B", "", "", "", "", "", "", ""], // blank -> false (not checked)
+  ],
+  "Sample Plan": [["Cohort", "Visit", "Period", "Timepoint", "Sample Type", "Required (Y/W/O/N)", "Order"]],
+  "Value Aliases": [["Dimension", "Raw Value", "Canonical Value"]],
+};
+const handEditedCfg = P21Recon.parseConfigWorkbookSheets(handEditedSheets);
+assert.strictEqual(handEditedCfg.merge2, null, "a blank 'Has Stage 2 merge?' cell must parse as no Stage 2 merge at all, not an empty object");
+assert.strictEqual(handEditedCfg.fieldMappings[0].include, true, "a blank Include cell must default to true, matching the JSON schema's default");
+assert.strictEqual(handEditedCfg.fieldMappings[1].include, false, "a lowercase 'n' must still parse as excluded");
+assert.strictEqual(handEditedCfg.expectedSample.sources.A.enabled, true, "'yes' must be accepted as truthy, not just 'Y'");
+assert.strictEqual(handEditedCfg.expectedSample.sources.B.enabled, false, "a blank Enabled cell must default to false (not checked)");
+assert.strictEqual(handEditedCfg.merge1.primaryKey.normVariant, "alnum-upper");
+console.log("[PASS] parseConfigWorkbookSheets handles blank cells and case-insensitive Y/N/yes the same way the rest of the tool's config import does, and a blank Stage-2 flag correctly means no Stage 2 merge.");
+
 console.log("\nALL TESTS PASSED");

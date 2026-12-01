@@ -878,6 +878,198 @@
     };
   }
 
+  // ============================================================================
+  // Configuration workbook (tabular twin of config.schema.json / buildConfigExport())
+  // ============================================================================
+  // The JSON export/import (index.html's buildConfigExport/applyImportedConfig) is the
+  // canonical, documented format (config.schema.json). This is a second, purely cosmetic
+  // serialization of the exact same data as a multi-sheet spreadsheet, for people who'd
+  // rather open and edit a table of columns than hand-edit JSON. Both directions are pure
+  // data transforms — no DOM, no file I/O — so index.html only has to read/write the actual
+  // .xlsx bytes (via the SheetJS library already loaded for the P21-style report) and can
+  // feed the result straight into the existing applyImportedConfig(), sharing all of its
+  // validation/apply logic rather than duplicating it for a second file format.
+  //
+  // buildConfigWorkbookSheets(cfg) -> { order: [sheetName, ...], sheets: { sheetName: rows } }
+  //   rows is an array of arrays, header row first — exactly what a sheet-writing library
+  //   (or a human reading the array in a test) expects.
+  // parseConfigWorkbookSheets(sheets) -> cfg, where sheets is { sheetName: rows } (rows as
+  //   read back from a spreadsheet: header row first, blank trailing rows already acceptable
+  //   since blank rows are filtered out here). Returns the same shape buildConfigExport()
+  //   produces, so it can be passed straight to applyImportedConfig().
+  const CONFIG_SHEET_ORDER = ["Overview", "Merge Keys", "Field Mappings", "Expected Sample Sources", "Sample Plan", "Value Aliases"];
+  const CONFIG_NORM_VARIANTS = ["trim-upper", "alnum-upper", "alnum-upper-no-leading-zeros"];
+
+  function cfgCellStr(v) {
+    if (v === undefined || v === null) return "";
+    return String(v).trim();
+  }
+  function cfgYN(b) {
+    return b ? "Y" : "N";
+  }
+  // Blank means "unspecified" (callers decide the default); anything else is Y/yes/true/1 => true.
+  function cfgTruthy(v) {
+    const s = cfgCellStr(v).toLowerCase();
+    return s === "y" || s === "yes" || s === "true" || s === "1";
+  }
+  function cfgNormVariant(v) {
+    const s = cfgCellStr(v);
+    return CONFIG_NORM_VARIANTS.includes(s) ? s : "trim-upper";
+  }
+
+  function buildConfigWorkbookSheets(cfg) {
+    cfg = cfg || {};
+    const sl = cfg.sourceLabels || {};
+    const m1 = cfg.merge1 || {};
+    const m2 = cfg.merge2 || null;
+    const es = cfg.expectedSample || {};
+    const srcs = es.sources || {};
+
+    const overview = [
+      ["Setting", "Value"],
+      ["Schema version", cfg.schemaVersion !== undefined ? cfg.schemaVersion : 1],
+      ["Generated at", cfg.generatedAt || ""],
+      ["Source A label", sl.A || ""],
+      ["Source B label", sl.B || ""],
+      ["Source C label", sl.C || ""],
+      ["Has Stage 2 merge (Source C)?", cfgYN(!!m2)],
+      ["Merge 2 not-done column", m2 ? (m2.notDoneCol || "") : ""],
+      ["Merge 2 not-done value", m2 ? (m2.notDoneValue || "Y") : ""],
+    ];
+
+    const mergeKeys = [["Stage", "Role", "Label", "Column (Left)", "Column (Right)", "Normalization"]];
+    if (m1.primaryKey) {
+      mergeKeys.push(["1", "Primary", "Primary Key", m1.primaryKey.colA || "", m1.primaryKey.colB || "", m1.primaryKey.normVariant || "trim-upper"]);
+    }
+    ((m1.fallbackKey && m1.fallbackKey.components) || []).forEach((c, i) => {
+      mergeKeys.push(["1", "Fallback", c.label || `Key ${i + 1}`, c.colA || "", c.colB || "", c.normVariant || "trim-upper"]);
+    });
+    if (m2) {
+      ((m2.primaryKey && m2.primaryKey.components) || []).forEach((c, i) => {
+        mergeKeys.push(["2", "Primary", c.label || `Key ${i + 1}`, c.colA || "", c.colB || "", c.normVariant || "trim-upper"]);
+      });
+      ((m2.fallbackKey && m2.fallbackKey.components) || []).forEach((c, i) => {
+        mergeKeys.push(["2", "Fallback", c.label || `Key ${i + 1}`, c.colA || "", c.colB || "", c.normVariant || "trim-upper"]);
+      });
+    }
+
+    const fieldMappings = [["Stage", "Include", "Label", "Column (Left)", "Column (Right)", "Type", "Tolerance (days, or minutes for Time)"]];
+    (cfg.fieldMappings || []).forEach((f) => {
+      fieldMappings.push(["1", cfgYN(f.include !== false), f.label || "", f.colA || "", f.colB || "", f.type || "exact", f.toleranceDays || 0]);
+    });
+    (cfg.fieldMappings2 || []).forEach((f) => {
+      fieldMappings.push(["2", cfgYN(f.include !== false), f.label || "", f.colA || "", f.colB || "", f.type || "exact", f.toleranceDays || 0]);
+    });
+
+    const expSources = [["Source", "Enabled", "Subject Column", "Visit Column", "Sample Type Column", "Cohort Column", "Period Column", "Timepoint Column"]];
+    ["A", "B", "C"].forEach((k) => {
+      const s = srcs[k] || {};
+      expSources.push([k, cfgYN(!!s.enabled), s.subjectCol || "", s.visitCol || "", s.sampleTypeCol || "", s.cohortCol || "", s.periodCol || "", s.timepointCol || ""]);
+    });
+
+    const samplePlan = [["Cohort", "Visit", "Period", "Timepoint", "Sample Type", "Required (Y/W/O/N)", "Order"]];
+    (es.samplePlan || []).forEach((p) => {
+      samplePlan.push([p.cohort || "", p.visit || "", p.period || "", p.timepoint || "", p.sampleType || "", p.required || "Y", p.order || ""]);
+    });
+
+    const valueAliases = [["Dimension", "Raw Value", "Canonical Value"]];
+    (es.valueAliases || []).forEach((a) => {
+      valueAliases.push([a.dimension || "", a.raw || "", a.canonical || ""]);
+    });
+
+    return {
+      order: CONFIG_SHEET_ORDER.slice(),
+      sheets: {
+        "Overview": overview,
+        "Merge Keys": mergeKeys,
+        "Field Mappings": fieldMappings,
+        "Expected Sample Sources": expSources,
+        "Sample Plan": samplePlan,
+        "Value Aliases": valueAliases,
+      },
+    };
+  }
+
+  function cfgSheetRows(sheets, name) {
+    const rows = (sheets && sheets[name]) || [];
+    if (!rows.length) return [];
+    return rows.slice(1).filter((r) => r && r.some((c) => cfgCellStr(c) !== ""));
+  }
+
+  function parseConfigWorkbookSheets(sheets) {
+    sheets = sheets || {};
+
+    const overviewRows = cfgSheetRows(sheets, "Overview");
+    const ov = {};
+    overviewRows.forEach((r) => { ov[cfgCellStr(r[0]).toLowerCase()] = r[1]; });
+    const schemaVersionRaw = ov["schema version"];
+    const schemaVersion = cfgCellStr(schemaVersionRaw) === "" ? 1 : Number(schemaVersionRaw);
+    const generatedAt = cfgCellStr(ov["generated at"]);
+    const sourceLabels = { A: cfgCellStr(ov["source a label"]), B: cfgCellStr(ov["source b label"]), C: cfgCellStr(ov["source c label"]) };
+    const hasMerge2 = cfgTruthy(ov["has stage 2 merge (source c)?"]);
+    const notDoneCol = cfgCellStr(ov["merge 2 not-done column"]);
+    const notDoneValue = cfgCellStr(ov["merge 2 not-done value"]) || "Y";
+
+    const keyRows = cfgSheetRows(sheets, "Merge Keys");
+    function keyComponent(r) {
+      return { label: cfgCellStr(r[2]) || "Key", colA: cfgCellStr(r[3]), colB: cfgCellStr(r[4]), normVariant: cfgNormVariant(r[5]) };
+    }
+    const stage1Primary = keyRows.find((r) => cfgCellStr(r[0]) === "1" && /primary/i.test(cfgCellStr(r[1])));
+    const stage1Fallback = keyRows.filter((r) => cfgCellStr(r[0]) === "1" && /fallback/i.test(cfgCellStr(r[1]))).map(keyComponent);
+    const stage2Primary = keyRows.filter((r) => cfgCellStr(r[0]) === "2" && /primary/i.test(cfgCellStr(r[1]))).map(keyComponent);
+    const stage2Fallback = keyRows.filter((r) => cfgCellStr(r[0]) === "2" && /fallback/i.test(cfgCellStr(r[1]))).map(keyComponent);
+
+    const merge1 = {
+      primaryKey: stage1Primary
+        ? { colA: cfgCellStr(stage1Primary[3]), colB: cfgCellStr(stage1Primary[4]), normVariant: cfgNormVariant(stage1Primary[5]) }
+        : { colA: "", colB: "" },
+      fallbackKey: { components: stage1Fallback },
+    };
+    const merge2 = hasMerge2 ? {
+      primaryKey: { components: stage2Primary },
+      fallbackKey: { components: stage2Fallback },
+      notDoneCol, notDoneValue,
+    } : null;
+
+    const fmRows = cfgSheetRows(sheets, "Field Mappings");
+    function fieldMappingRow(r) {
+      return {
+        include: cfgCellStr(r[1]) === "" ? true : cfgTruthy(r[1]),
+        label: cfgCellStr(r[2]), colA: cfgCellStr(r[3]), colB: cfgCellStr(r[4]),
+        type: cfgCellStr(r[5]) || "exact", toleranceDays: Number(r[6]) || 0,
+      };
+    }
+    const fieldMappings = fmRows.filter((r) => cfgCellStr(r[0]) === "1").map(fieldMappingRow);
+    const fieldMappings2 = fmRows.filter((r) => cfgCellStr(r[0]) === "2").map(fieldMappingRow);
+
+    const esRows = cfgSheetRows(sheets, "Expected Sample Sources");
+    const blankExpSource = () => ({ enabled: false, subjectCol: "", visitCol: "", sampleTypeCol: "", cohortCol: "", periodCol: "", timepointCol: "" });
+    const sources = { A: blankExpSource(), B: blankExpSource(), C: blankExpSource() };
+    esRows.forEach((r) => {
+      const k = cfgCellStr(r[0]).toUpperCase();
+      if (!sources[k]) return;
+      sources[k] = {
+        enabled: cfgTruthy(r[1]), subjectCol: cfgCellStr(r[2]), visitCol: cfgCellStr(r[3]), sampleTypeCol: cfgCellStr(r[4]),
+        cohortCol: cfgCellStr(r[5]), periodCol: cfgCellStr(r[6]), timepointCol: cfgCellStr(r[7]),
+      };
+    });
+
+    const spRows = cfgSheetRows(sheets, "Sample Plan");
+    const samplePlan = spRows.map((r) => ({
+      cohort: cfgCellStr(r[0]), visit: cfgCellStr(r[1]), period: cfgCellStr(r[2]), timepoint: cfgCellStr(r[3]),
+      sampleType: cfgCellStr(r[4]), required: cfgCellStr(r[5]) || "Y", order: cfgCellStr(r[6]),
+    }));
+
+    const vaRows = cfgSheetRows(sheets, "Value Aliases");
+    const valueAliases = vaRows.map((r) => ({ dimension: cfgCellStr(r[0]), raw: cfgCellStr(r[1]), canonical: cfgCellStr(r[2]) }));
+
+    return {
+      schemaVersion, generatedAt, sourceLabels, merge1, merge2,
+      fieldMappings, fieldMappings2,
+      expectedSample: { sources, samplePlan, valueAliases },
+    };
+  }
+
   const P21Recon = {
     normTrimUpper, normAlnumUpper, normAlnumUpperNoLeadingZeros,
     categoryForHeader, profileColumn, profileFile, computeOverlap,
@@ -886,6 +1078,7 @@
     parseDateTime, parseTimeOfDay, dateTimeToEpochMinutes,
     keyHealthCheck, flattenStageResult, computeStatusAndQuery,
     buildP21StyleReport,
+    buildConfigWorkbookSheets, parseConfigWorkbookSheets,
   };
 
   if (typeof module !== "undefined" && module.exports) module.exports = P21Recon;
